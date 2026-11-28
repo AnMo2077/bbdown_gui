@@ -170,6 +170,11 @@ class BBDownTests(unittest.TestCase):
         self.assertIn("3", args)
         self.assertIn("--video-only", args)
 
+    def test_build_args_all_pages_for_season(self):
+        args = self.runner.build_args("ss5020", {"select_page": "ALL"})
+        self.assertIn("-p", args)
+        self.assertEqual(args[args.index("-p") + 1], "ALL")
+
     def test_progress_parse(self):
         self.assertEqual(BBDownRunner._parse_progress("下载中 45.5%"), 45)
         self.assertEqual(BBDownRunner._parse_progress("[====    ]"), 10)
@@ -281,6 +286,22 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(data["ok"])
         self.assertIn("视频地址", data["error"])
 
+    def test_start_download_defaults_to_all_pages(self):
+        captured = {}
+
+        def fake_start(url, overrides, **kwargs):
+            captured["url"] = url
+            captured["overrides"] = overrides
+
+        with mock.patch.object(self.server.runner, "start", side_effect=fake_start):
+            status, data = _post(
+                self.server,
+                {"action": "start_download", "url": "ss5020"},
+            )
+        self.assertTrue(data["ok"])
+        self.assertEqual(captured["url"], "ss5020")
+        self.assertEqual(captured["overrides"]["select_page"], "ALL")
+
     def test_status_shape(self):
         status, data = _post(self.server, {"action": "status", "since": 0})
         self.assertTrue(data["ok"])
@@ -338,7 +359,7 @@ class UpdateLinksTests(unittest.TestCase):
         self.assertEqual(links, [{"name": "官网", "url": "https://example.com/"}])
 
     def test_remote_config_reads_update_json_url(self):
-        text = "prog_ver=2.2\nupdate=y\nurl=https://example.com/\nupdatejsonurl=https://example.com/update.json"
+        text = "prog_ver=2.2.1\nupdate=y\nurl=https://example.com/\nupdatejsonurl=https://example.com/update.json"
         self.assertEqual(
             RemoteAPI._parse(text, "updatejsonurl="),
             "https://example.com/update.json",
@@ -357,7 +378,7 @@ class NicknameTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version_tuple(self):
-        self.assertGreater(_version_tuple("2.2"), _version_tuple("2.1"))
+        self.assertGreater(_version_tuple("2.2.1"), _version_tuple("2.2"))
         self.assertEqual(_version_tuple("v2.0.0"), (2, 0, 0))
 
 

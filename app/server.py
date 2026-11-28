@@ -24,7 +24,7 @@ from .bbdown import BBDownRunner, decode_line, mask_secrets
 from .qrlogin import BiliQRLogin
 from .config import ConfigManager, DEFAULT_CONFIG
 
-APP_VERSION = "2.2"
+APP_VERSION = "2.2.1"
 PUBLISHER = "AnMo_C"
 LOG_LIMIT = 800
 CORE_FILES = ("BBDown.exe", "curl.exe", "aria2c.exe", "ffmpeg.exe")
@@ -541,11 +541,10 @@ class AppServer:
         if self._running:
             raise RuntimeError("已有下载任务在运行")
 
-        page = str(payload.get("page") or "").strip()
+        page = str(payload.get("page") or "").strip() or "ALL"
         quality = str(payload.get("quality") or "").strip()
         overrides = {}
-        if page:
-            overrides["select_page"] = page
+        overrides["select_page"] = page
         if quality:
             overrides["dfn_priority"] = quality
         if "video_only" in payload:
@@ -1138,7 +1137,7 @@ def _version_tuple(text):
 
 def _make_handler(app):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "BiliDownloader/2.2"
+        server_version = "BiliDownloader/2.2.1"
 
         def log_message(self, fmt, *args):  # noqa: A003 - 静默访问日志
             return

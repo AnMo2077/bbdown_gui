@@ -1,11 +1,11 @@
-/* BiliDownloader 2.2 — 前端逻辑（无框架、无外部依赖） */
+/* BiliDownloader 2.2.1 — 前端逻辑（无框架、无外部依赖） */
 (() => {
   'use strict';
 
   const $ = (id) => document.getElementById(id);
 
   const state = {
-    version: '2.2',
+    version: '2.2.1',
     publisher: 'AnMo_C',
     defaultDir: '',
     config: {},
@@ -764,7 +764,7 @@
 
   function buildDownloadPayload(url, extra = {}) {
     const mode = $('part-mode').value;
-    let page = '';
+    let page = 'ALL';
     if (mode === 'specific') page = ($('page-range').value || '').trim();
     else if (mode === 'last') page = 'LAST';
     if (mode === 'specific' && !page) {
