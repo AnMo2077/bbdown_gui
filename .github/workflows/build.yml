@@ -17,7 +17,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.event_name }}-${{ github.ref }}-${{ inputs.release_tag || 'default' }}
   cancel-in-progress: true
 
 env:
