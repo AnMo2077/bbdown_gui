@@ -2,7 +2,8 @@
 param(
     [string]$Toolchain = "stable-gnu",
     [switch]$SkipTests,
-    [switch]$TestOnly
+    [switch]$TestOnly,
+    [switch]$Portable
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,6 +39,24 @@ if (-not $env:CARGO_TARGET_DIR) {
 
 Write-Host "Toolchain: $Toolchain"
 Write-Host "Target:    $env:CARGO_TARGET_DIR"
+Write-Host "Portable:  $Portable"
+
+if ($Portable) {
+    $requiredFiles = @(
+        "BBDown.exe", "ffmpeg.exe", "aria2c.exe", "curl.exe",
+        "curl-ca-bundle.crt", "libcurl-x64.dll",
+        "avcodec-61.dll", "avdevice-61.dll", "avfilter-10.dll",
+        "avformat-61.dll", "avutil-59.dll", "postproc-58.dll",
+        "swresample-5.dll", "swscale-8.dll"
+    )
+    $repositoryRoot = Split-Path -Parent $PSScriptRoot
+    $missing = $requiredFiles | Where-Object {
+        -not (Test-Path -LiteralPath (Join-Path $repositoryRoot $_))
+    }
+    if ($missing) {
+        throw "Portable build is missing: $($missing -join ', '). Run scripts\\fetch-binaries.ps1 first."
+    }
+}
 
 Push-Location $PSScriptRoot
 try {
@@ -52,7 +71,11 @@ try {
         return
     }
 
-    & cargo "+$Toolchain" build --release
+    $buildArgs = @("+$Toolchain", "build", "--release")
+    if ($Portable) {
+        $buildArgs += @("--features", "portable")
+    }
+    & cargo @buildArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Release build failed"
     }
@@ -64,8 +87,10 @@ try {
 
     $dist = Join-Path $PSScriptRoot "dist"
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
-    Copy-Item $releaseExe (Join-Path $dist "BiliDownloader.exe") -Force
-    Write-Host "Built: $(Join-Path $dist 'BiliDownloader.exe')"
+    $outputName = if ($Portable) { "BiliDownloader-portable.exe" } else { "BiliDownloader.exe" }
+    $outputPath = Join-Path $dist $outputName
+    Copy-Item $releaseExe $outputPath -Force
+    Write-Host "Built: $outputPath"
 }
 finally {
     Pop-Location

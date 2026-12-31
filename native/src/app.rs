@@ -766,6 +766,9 @@ fn resolve_home() -> PathBuf {
             return PathBuf::from(path);
         }
     }
+    if let Some(dir) = crate::portable::data_dir() {
+        return dir;
+    }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
@@ -875,6 +878,7 @@ impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let home = resolve_home();
         let config = Config::load(&home);
+        let default_work_dir = config.work_dir(&home);
         let queue = crate::model::load_queue(&home);
         let history = crate::model::load_history(&home);
         let next_id = queue.iter().map(|item| item.id).max().unwrap_or(0) + 1;
@@ -909,7 +913,7 @@ impl AppView {
 
         let work_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("留空：程序目录/Downloads")
+                .placeholder(format!("留空：{}", default_work_dir.display()))
                 .default_value(config.work_dir.clone())
         });
         let output_input = cx.new(|cx| {
@@ -919,12 +923,12 @@ impl AppView {
         });
         let ffmpeg_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("留空：程序目录/ffmpeg.exe")
+                .placeholder("留空：自动使用内置或程序目录 ffmpeg.exe")
                 .default_value(config.ffmpeg_path.clone())
         });
         let aria2c_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("留空：由 BBDown 查找 aria2c")
+                .placeholder("留空：自动使用内置或程序目录 aria2c.exe")
                 .default_value(config.aria2c_path.clone())
         });
         let aria2_args_input = cx.new(|cx| {
@@ -3294,16 +3298,15 @@ impl AppView {
         );
 
         let ffmpeg_ok = self.config.ffmpeg_path(&self.home).is_file();
-        let aria2c_path = if self.config.aria2c_path.trim().is_empty() {
-            self.home.join("aria2c.exe")
-        } else {
-            PathBuf::from(self.config.aria2c_path.trim())
-        };
+        let aria2c_path = self.config.aria2c_path(&self.home);
         let core_files = [
             ("BBDown.exe", bbdown::available(&self.home)),
             ("ffmpeg.exe", ffmpeg_ok),
             ("aria2c.exe", aria2c_path.is_file()),
-            ("curl.exe", self.home.join("curl.exe").is_file()),
+            (
+                "curl.exe",
+                crate::portable::tool_path(&self.home, "curl.exe").is_file(),
+            ),
         ];
         let mut core_rows: Vec<AnyElement> = Vec::new();
         for (name, ok) in core_files {
@@ -5104,7 +5107,7 @@ impl AppView {
                     Self::path_input_row(
                         "work-pick",
                         "下载目录",
-                        "传给 BBDown 的 --work-dir；留空时使用程序目录下的 Downloads。",
+                        "传给 BBDown 的 --work-dir；留空时便携版使用系统视频目录的 BiliDownloaders，普通版使用程序目录的 Downloads。",
                         &self.work_input,
                         SettingField::WorkDir,
                         theme,
@@ -5122,7 +5125,7 @@ impl AppView {
                     Self::path_input_row(
                         "ffmpeg-pick",
                         "ffmpeg.exe",
-                        "用于 MP3 转码与混流；留空时查找程序目录下的 ffmpeg.exe。",
+                        "用于 MP3 转码与混流；留空时自动使用内置工具或程序目录的 ffmpeg.exe。",
                         &self.ffmpeg_input,
                         SettingField::Ffmpeg,
                         theme,
@@ -5131,7 +5134,7 @@ impl AppView {
                     Self::path_input_row(
                         "aria2c-pick",
                         "aria2c.exe",
-                        "可选。留空时由 BBDown 在程序目录或 PATH 中查找。",
+                        "可选。留空时自动使用内置工具或程序目录的 aria2c.exe。",
                         &self.aria2c_input,
                         SettingField::Aria2c,
                         theme,
@@ -5149,7 +5152,7 @@ impl AppView {
                     .child(
                         info_card(
                             "路径解析顺序",
-                            "留空的路径会回退到程序目录下的 Downloads、ffmpeg.exe 与 aria2c.exe。",
+                            "便携版留空时默认使用系统视频目录的 BiliDownloaders 和临时解压的内置工具；普通版回退到程序目录。",
                             theme,
                         )
                     )
@@ -5857,11 +5860,7 @@ impl AppView {
 
         let bbdown_ok = bbdown::available(&self.home);
         let ffmpeg_ok = self.config.ffmpeg_path(&self.home).is_file();
-        let aria2c_path = if self.config.aria2c_path.trim().is_empty() {
-            self.home.join("aria2c.exe")
-        } else {
-            PathBuf::from(self.config.aria2c_path.trim())
-        };
+        let aria2c_path = self.config.aria2c_path(&self.home);
         let runtime_rows = vec![
             info_row("数据目录", &self.home.to_string_lossy(), theme),
             info_row(

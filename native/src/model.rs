@@ -187,7 +187,7 @@ impl Config {
     pub fn work_dir(&self, home: &Path) -> PathBuf {
         let raw = self.work_dir.trim();
         if raw.is_empty() {
-            home.join("Downloads")
+            crate::portable::default_download_dir().unwrap_or_else(|| home.join("Downloads"))
         } else {
             PathBuf::from(raw)
         }
@@ -205,7 +205,16 @@ impl Config {
     pub fn ffmpeg_path(&self, home: &Path) -> PathBuf {
         let raw = self.ffmpeg_path.trim();
         if raw.is_empty() {
-            home.join("ffmpeg.exe")
+            crate::portable::tool_path(home, "ffmpeg.exe")
+        } else {
+            PathBuf::from(raw)
+        }
+    }
+
+    pub fn aria2c_path(&self, home: &Path) -> PathBuf {
+        let raw = self.aria2c_path.trim();
+        if raw.is_empty() {
+            crate::portable::tool_path(home, "aria2c.exe")
         } else {
             PathBuf::from(raw)
         }
@@ -426,13 +435,19 @@ pub fn build_args(cfg: &Config, item: &QueueItem, home: &Path) -> Vec<String> {
         cfg.work_dir(home).to_string_lossy().into_owned(),
     ]);
 
-    let ffmpeg = cfg.ffmpeg_path.trim();
-    if !ffmpeg.is_empty() {
-        args.extend(["--ffmpeg-path".into(), ffmpeg.into()]);
+    let ffmpeg = cfg.ffmpeg_path(home);
+    if !cfg.ffmpeg_path.trim().is_empty() || ffmpeg.is_file() {
+        args.extend([
+            "--ffmpeg-path".into(),
+            ffmpeg.to_string_lossy().into_owned(),
+        ]);
     }
-    let aria2c = cfg.aria2c_path.trim();
-    if !aria2c.is_empty() {
-        args.extend(["--aria2c-path".into(), aria2c.into()]);
+    let aria2c = cfg.aria2c_path(home);
+    if cfg.use_aria2c && (!cfg.aria2c_path.trim().is_empty() || aria2c.is_file()) {
+        args.extend([
+            "--aria2c-path".into(),
+            aria2c.to_string_lossy().into_owned(),
+        ]);
     }
     if cfg.use_aria2c {
         args.push("--use-aria2c".into());

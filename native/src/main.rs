@@ -4,6 +4,7 @@ mod app;
 mod bbdown;
 mod bili;
 mod model;
+mod portable;
 mod util;
 
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
@@ -14,6 +15,10 @@ use app::AppView;
 const APP_TITLE: &str = "BiliDownloader";
 
 fn main() {
+    if let Err(error) = portable::prepare() {
+        portable::show_fatal(&error);
+        return;
+    }
     application()
         // `Assets` 只包含 gpui-component 的默认图标子集；原生版需要完整图标目录。
         .with_assets(assets::AllAssets)

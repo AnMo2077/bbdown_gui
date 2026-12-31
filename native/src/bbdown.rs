@@ -51,7 +51,7 @@ impl ProcessControl {
 }
 
 pub fn exe_path(home: &Path) -> PathBuf {
-    home.join("BBDown.exe")
+    crate::portable::tool_path(home, "BBDown.exe")
 }
 
 pub fn available(home: &Path) -> bool {
@@ -248,6 +248,19 @@ pub fn run_task(
     let started_at = chrono::Local::now();
 
     let mut command = Command::new(exe_path(home));
+    if let Some(tools_dir) = crate::portable::tools_dir() {
+        let mut paths = vec![tools_dir.clone()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            command.env("PATH", joined);
+        }
+        let ca_bundle = tools_dir.join("curl-ca-bundle.crt");
+        if ca_bundle.is_file() {
+            command.env("CURL_CA_BUNDLE", ca_bundle);
+        }
+    }
     command
         .args(&args)
         .current_dir(home)

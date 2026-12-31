@@ -5,6 +5,9 @@ edition = "2024"
 description = "BiliDownloader 的原生 Windows 桌面界面（Rust + GPUI Kit）"
 license = "MIT"
 
+[features]
+portable = ["dep:windows-sys"]
+
 [[bin]]
 name = "BiliDownloader"
 path = "src/main.rs"
@@ -22,6 +25,11 @@ encoding_rs = "0.8"
 regex = "1"
 qrcodegen = "1.8"
 arboard = { version = "3", default-features = false }
+windows-sys = { version = "0.59", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
 
 [profile.release]
 opt-level = 2

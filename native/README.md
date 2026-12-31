@@ -7,6 +7,7 @@
 ## 功能
 
 - **原生桌面窗口**：GPUI Kit 1.2 / GPUI，D3D11 渲染，自定义标题栏与固定左侧导航栏；顶层菜单按旧版 Web UI 恢复为「首页 / 下载 / 登录 / 设置 / 关于」，指标卡不使用柱状“心率图”。
+- **单文件便携版**：`portable` 特性会把 BBDown、ffmpeg 及 DLL、aria2c、curl 内嵌进 exe；启动时解压到 `%TEMP%\BiliDownloader\portable\<版本>` 并复用，用户配置保存到 `%LOCALAPPDATA%\BiliDownloader`，默认下载到系统视频目录的 `BiliDownloaders`。
 - **WinUI 风格动效**：主导航与下载 / 设置二级菜单共用同一套动画：选中胶囊与强调条作为整体以 300ms FastOutSlowIn 曲线滑动，文字颜色 260ms 颜色交叉淡变，页面内容 300ms 向上淡入；指标数字与下载进度条平滑插值。
 - **内部动效帧时钟**：所有界面动效统一通过 `Animation::with_max_fps(180)` 调度，并关闭失焦时的 30fps 降频；由 VSync 按显示器刷新率呈现。该帧时钟只用于内部调度，不在标题栏、侧栏、状态栏或关于页显示。
 - **WinUI 风格主题设置**：浅色 / 深色 / 跟随系统主题预览卡片、12 个预设强调色（每种都有独立的明暗变体）、旧版 `#RRGGBB` 自定义强调色，以及读取 `HKCU\Software\Microsoft\Windows\DWM\AccentColor` 的「跟随 Windows」模式。
@@ -99,6 +100,16 @@ GitHub Raw 不可用时的严格失败状态（不显示旧日志）：
 
 ## 运行
 
+推荐使用单文件便携版：
+
+```powershell
+.\native\dist\BiliDownloader-portable.exe
+```
+
+便携版无需把第三方工具放在 exe 同目录。首次启动会解压内置工具到临时目录，配置、登录信息、历史和队列保存在 `%LOCALAPPDATA%\BiliDownloader`；后续启动会复用设置。默认下载目录由系统已知文件夹 `FOLDERID_Videos` 解析为 `Videos\BiliDownloaders`，可在设置中修改。
+
+普通版直接从仓库运行：
+
 在仓库根目录双击 `run_native.bat`，或直接运行：
 
 ```powershell
@@ -115,7 +126,7 @@ GitHub Raw 不可用时的严格失败状态（不显示旧日志）：
 
 因此在仓库中放在 `native\dist\` 的可执行文件会使用仓库根目录的 `gui_config.json`、`BBDown.exe`、ffmpeg 与 `Downloads`。 
 
-> 可执行文件本身不含 BBDown / ffmpeg。独立分发到其他目录时，请把 BBDown、ffmpeg 及其 DLL、aria2c / curl 与配置放在同一个程序目录。
+> 普通版可执行文件本身不含 BBDown / ffmpeg；便携版内嵌这些工具。
 
 ## 构建
 
@@ -144,6 +155,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native\build.ps1 -TestOnly
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File native\build.ps1 -Toolchain stable-msvc
+
+# 构建单文件便携版
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-binaries.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File native\build.ps1 -Portable
 ```
 
 也可以直接使用 Cargo：
@@ -202,6 +217,7 @@ native/
     app.rs              原生界面、页面状态、事件循环与队列调度
     bbdown.rs           BBDown 进程、日志 / 进度、MP3 转换、停止任务
     bili.rs             登录检测、昵称、会员判断、扫码登录、远程更新
+    portable.rs         便携版工具内嵌、TEMP 解压、已知视频目录与持久化数据
     model.rs            兼容配置、队列 / 历史、参数拼装、进度与更新解析
     util.rs             编码自适应、凭证掩码、路径打开、主题检测、剪贴板
 ```
@@ -228,11 +244,12 @@ native/
 - 更新通道实测：关于页下拉框展开显示「国内域名（默认）」与「GitHub Raw（备用）」两个选项；选择 GitHub Raw 后在隔离配置中写入 `"update_channel": "github-raw"` 并立即重新检测。由于 Raw 镜像尚未推送到远端，本次验证显示检测失败、远端版本为「—」，旧公告与更新日志被清空，未从国内域名回退取数据。
 - 通道恢复实测：用 `github-raw` 配置启动并等待 Raw 检查失败，点击「改用国内域名（默认）重试」后配置写回 `domestic`，随后成功进入首页。
 - 加载动效实测：连续截取检测期间的图标帧，圆形刷新图标持续旋转；检测完成后恢复静态图标。
+- 便携版实测：空目录只放 `BiliDownloader-portable.exe` 即可启动；工具解压到隔离 TEMP 的 `BiliDownloader\portable\2.3.0`，配置写入隔离 `LOCALAPPDATA\BiliDownloader`。默认下载路径正确解析为系统视频目录的 `BiliDownloaders`；在设置中切换主题保存后，重启便携版仍保持已保存的设置。
 - 帧率自检仍通过 `--frame-benchmark 5` 写入数据文件（当前显示器约 179.58 fps），仅用于内部核对，界面不显示帧率或技术栈标识。
 - 外观实测：WinUI 风格主题卡片、12 色色板、强调色来源下拉框和 WinUI 弹层均已实机渲染；手动绿色 `#00CC6A` 与「跟随 Windows」系统强调色都能正确应用到按钮、导航与开关。
 - 动效实测：`--motion-tour` 与 `--subnav-tour` 自动轮播并以约 120ms 间隔连续截帧；主导航、下载二级菜单与设置二级菜单的选中胶囊均连续移动，没有选中背景瞬移，文字颜色平滑交叉。
 
 ## 说明
 
-- 发布由 `.github/workflows/build.yml` 在推送 `v*` 标签时自动运行测试、构建，并上传 `BiliDownloader.exe`、`BiliDownloader.exe.md5` 到 GitHub Release；手动触发可填写已有 `release_tag` 发布，留空只上传 Artifact。
+- 发布由 `.github/workflows/build.yml` 在推送 `v*` 标签时自动运行测试，构建普通版与单文件便携版，并上传两者的 exe 与 `.md5` 到 GitHub Release；手动触发可填写已有 `release_tag` 发布，留空只上传 Artifact。
 - 项目仅用于学习与个人备份；请只下载你有权保存的内容。
