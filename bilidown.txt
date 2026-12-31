@@ -1,0 +1,6 @@
+prog_ver=2.3.0
+ad=沃甘霖酿
+log=2.3.0 更新日志:\n1. 全新原生桌面版（Rust + GPUI Kit）\n2. 下载队列与批量下载管理\n3. MP3 音频转码与跨盘归集\n4. 扫码登录、会员检测与主题设置\n5. 启动更新检测、可选 / 强制更新与双通道切换
+url=https://github.com/AnMo2077/bbdown_gui/releases/latest
+updatejsonurl=https://raw.githubusercontent.com/AnMo2077/bbdown_gui/main/update-links.json
+update=y

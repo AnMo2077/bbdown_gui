@@ -1,0 +1,30 @@
+[package]
+name = "bili-downloader-native"
+version = "2.3.0"
+edition = "2024"
+description = "BiliDownloader 的原生 Windows 桌面界面（Rust + GPUI Kit）"
+license = "MIT"
+
+[[bin]]
+name = "BiliDownloader"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "1.2.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "json"] }
+rfd = "0.15"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+winreg = "0.55"
+url = "2"
+encoding_rs = "0.8"
+regex = "1"
+qrcodegen = "1.8"
+arboard = { version = "3", default-features = false }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+strip = true

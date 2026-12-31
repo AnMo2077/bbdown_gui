@@ -78,6 +78,7 @@ Desktop.ini
 # Text files
 *.txt
 !requirements.txt
+!bilidown.txt
 
 # Logs
 *.log
@@ -110,3 +111,8 @@ libcurl-x64.def
 # 本地版本任务说明
 2.1/
 
+# Rust / GPUI 原生版构建与本地队列
+native/target/
+native/dist/
+native_queue.json
+frame_benchmark.json

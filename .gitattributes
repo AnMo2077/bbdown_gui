@@ -1,0 +1,12 @@
+# Legacy Python / Web UI is kept only for reference and is excluded from
+# GitHub linguist language statistics.
+*.py linguist-vendored
+app/** linguist-vendored
+installer/** linguist-vendored
+tests/** linguist-vendored
+scripts/** linguist-vendored
+requirements.txt linguist-vendored
+gui.py linguist-vendored
+build_installer.py linguist-vendored
+build_installer.bat linguist-vendored
+run.bat linguist-vendored

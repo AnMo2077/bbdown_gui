@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "发布标签；留空则只上传 Artifact，不创建 Release"
+        description: "发布标签（如 v2.3.0）；留空则只上传 Artifact，不发布 Release"
         required: false
-        default: "v2.2.1"
+        type: string
 
 permissions:
   contents: write
@@ -20,85 +20,122 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}\native\target
+
 jobs:
-  test:
+  windows-native:
     runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
         with:
-          python-version: "3.12"
+          workspaces: native
+          cache-on-failure: true
 
-      - name: Compile sources
-        run: python -m compileall -q app gui.py build_installer.py tests
-
-      - name: Run tests
-        run: python -m unittest discover -s tests -v
-
-  package:
-    needs: test
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
-    runs-on: windows-latest
-    env:
-      PYTHONUTF8: "1"
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Cache third-party binaries
-        uses: actions/cache@v4
-        with:
-          path: vendor
-          key: binaries-${{ hashFiles('scripts/fetch-binaries.ps1') }}
-          restore-keys: binaries-
-
-      - name: Fetch BBDown / ffmpeg / aria2c / curl
-        shell: pwsh
-        run: ./scripts/fetch-binaries.ps1
-
-      - name: Install build dependencies
-        run: python -m pip install --upgrade pip -r requirements.txt pyinstaller pillow customtkinter
-
-      - name: Build installer
-        run: python build_installer.py
-
-      - name: Verify installer
+      - name: Check Rust toolchain
         shell: pwsh
         run: |
-          Get-ChildItem dist
-          $setup = "dist/BiliDownloader-Setup-2.2.1.exe"
-          if (-not (Test-Path $setup)) { throw "安装包未生成: $setup" }
-          $info = (Get-Item $setup).VersionInfo
-          $sha = (Get-FileHash $setup -Algorithm SHA256).Hash
-          $md5 = (Get-FileHash $setup -Algorithm MD5).Hash
-          "Version: $($info.FileVersion) / $($info.ProductVersion)"
-          "Publisher: $($info.CompanyName)"
-          "SHA256: $sha"
-          "MD5: $md5"
-          Set-Content -Path dist/release-body.md -Encoding utf8 -Value @(
-            "BiliDownloader 2.2.1 自动构建",
-            "",
-            "- 安装包：BiliDownloader-Setup-2.2.1.exe",
-            "- SHA256：$sha",
-            "- MD5：$md5",
-            "",
-            "本次构建由 GitHub Actions 自动生成并上传。"
-          )
+          cargo +stable-msvc --version
+          rustc +stable-msvc --version
 
-      - name: Upload installer
+      - name: Locate Windows SDK fxc.exe
+        shell: pwsh
+        run: |
+          $binRoots = @(
+            "${env:ProgramFiles(x86)}\Windows Kits\10\bin",
+            "${env:ProgramFiles}\Windows Kits\10\bin"
+          )
+          $fxc = $binRoots |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_) } |
+            ForEach-Object {
+              Get-ChildItem -LiteralPath $_ -Recurse -Filter fxc.exe -ErrorAction SilentlyContinue
+            } |
+            Where-Object { $_.FullName -match '\\x64\\fxc\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $fxc) {
+            throw "Windows SDK fxc.exe (x64) was not found"
+          }
+          "GPUI_FXC_PATH=$($fxc.FullName)" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "fxc: $($fxc.FullName)"
+
+      - name: Verify release tag matches application version
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+        run: |
+          $cargoText = Get-Content -LiteralPath "native/Cargo.toml" -Raw
+          $modelText = Get-Content -LiteralPath "native/src/model.rs" -Raw
+          $cargoVersion = [regex]::Match(
+            $cargoText,
+            '(?m)^version\s*=\s*"([^"]+)"'
+          ).Groups[1].Value
+          $appVersion = [regex]::Match(
+            $modelText,
+            'APP_VERSION:\s*&str\s*=\s*"([^"]+)"'
+          ).Groups[1].Value
+          if (-not $cargoVersion -or -not $appVersion) {
+            throw "Could not read application version"
+          }
+          if ($cargoVersion -ne $appVersion) {
+            throw "Cargo version $cargoVersion does not match APP_VERSION $appVersion"
+          }
+          if ($env:RELEASE_TAG -ne "v$cargoVersion") {
+            throw "Release tag $env:RELEASE_TAG does not match v$cargoVersion"
+          }
+          Write-Host "Version verified: $env:RELEASE_TAG / $cargoVersion"
+
+      - name: Build and test native application
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ./native/build.ps1 -Toolchain stable-msvc
+
+      - name: Generate MD5 and release notes
+        shell: pwsh
+        run: |
+          $exe = "native/dist/BiliDownloader.exe"
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "Build output not found: $exe"
+          }
+          $md5 = (Get-FileHash -LiteralPath $exe -Algorithm MD5).Hash.ToLowerInvariant()
+          "$md5  BiliDownloader.exe" |
+            Set-Content -LiteralPath "$exe.md5" -Encoding ascii
+          $label = if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $env:GITHUB_REF_NAME
+          } else {
+            $env:GITHUB_SHA.Substring(0, 7)
+          }
+          $body = @(
+            "BiliDownloader $label"
+            ""
+            "Windows x64 原生版自动构建。"
+            ""
+            "- 文件：BiliDownloader.exe"
+            "- MD5：$md5"
+            "- 校验文件：BiliDownloader.exe.md5"
+            ""
+            "提交：$($env:GITHUB_SHA)"
+          ) -join "`n"
+          $body | Set-Content -LiteralPath "native/dist/release-body.md" -Encoding utf8
+          "ASSET_MD5=$md5" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "MD5: $md5"
+
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BiliDownloader-Setup
-          path: dist/BiliDownloader-Setup-*.exe
+          name: BiliDownloader-native
+          path: |
+            native/dist/BiliDownloader.exe
+            native/dist/BiliDownloader.exe.md5
           if-no-files-found: error
           retention-days: 14
 
@@ -107,9 +144,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
-          name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
-          body_path: dist/release-body.md
-          files: dist/BiliDownloader-Setup-*.exe
+          name: BiliDownloader ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          body_path: native/dist/release-body.md
+          files: |
+            native/dist/BiliDownloader.exe
+            native/dist/BiliDownloader.exe.md5
           overwrite_files: true
           draft: false
           prerelease: false
