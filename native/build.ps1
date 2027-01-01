@@ -39,6 +39,22 @@ if (-not $env:CARGO_TARGET_DIR) {
 Write-Host "Toolchain: $Toolchain"
 Write-Host "Target:    $env:CARGO_TARGET_DIR"
 
+$requiredFiles = @(
+    "BBDown.exe", "ffmpeg.exe", "aria2c.exe", "curl.exe", "curl-ca-bundle.crt"
+)
+$repositoryRoot = Split-Path -Parent $PSScriptRoot
+$missing = $requiredFiles | Where-Object {
+    -not (Test-Path -LiteralPath (Join-Path $repositoryRoot $_))
+}
+if (@(Get-ChildItem -LiteralPath $repositoryRoot -Filter "*.dll" -File).Count -eq 0) {
+    $missing += "*.dll"
+}
+if ($missing) {
+    throw "Portable build is missing: $($missing -join ', '). Run scripts\fetch-binaries.ps1 first."
+}
+$dllNames = @(Get-ChildItem -LiteralPath $repositoryRoot -Filter "*.dll" -File | Sort-Object -Property Name | ForEach-Object { $_.Name })
+$assetNames = @($requiredFiles) + @($dllNames)
+
 Push-Location $PSScriptRoot
 try {
     if (-not $SkipTests) {
@@ -52,7 +68,9 @@ try {
         return
     }
 
-    & cargo "+$Toolchain" build --release
+    $buildArgs = @("+$Toolchain", "build", "--release")
+    $buildArgs += @("--features", "portable")
+    & cargo @buildArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Release build failed"
     }
@@ -64,8 +82,47 @@ try {
 
     $dist = Join-Path $PSScriptRoot "dist"
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
-    Copy-Item $releaseExe (Join-Path $dist "BiliDownloader.exe") -Force
-    Write-Host "Built: $(Join-Path $dist 'BiliDownloader.exe')"
+    $outputPath = Join-Path $dist "BiliDownloader-portable.exe"
+    $temporaryOutput = "$outputPath.tmp"
+    Copy-Item -LiteralPath $releaseExe -Destination $temporaryOutput -Force
+
+    # Append bundled tools as a PE overlay instead of mapping them from the exe image.
+    # Warm starts then map only the small launcher and avoid loading ~330 MB of tools.
+    $stream = [System.IO.File]::Open(
+        $temporaryOutput,
+        [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::Write,
+        [System.IO.FileShare]::None
+    )
+    try {
+        $stream.Seek(0, [System.IO.SeekOrigin]::End) | Out-Null
+        [int64]$totalBytes = 0
+        foreach ($name in $assetNames) {
+            $source = Join-Path $repositoryRoot $name
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+                throw "Portable build asset is missing: $name"
+            }
+            $inputStream = [System.IO.File]::OpenRead($source)
+            try {
+                $inputStream.CopyTo($stream, 1048576)
+                $totalBytes += $inputStream.Length
+            }
+            finally {
+                $inputStream.Dispose()
+            }
+        }
+        $magic = [System.Text.Encoding]::ASCII.GetBytes("BDBUNDL1")
+        $stream.Write($magic, 0, $magic.Length)
+        $sizeBytes = [BitConverter]::GetBytes([int64]$totalBytes)
+        $stream.Write($sizeBytes, 0, $sizeBytes.Length)
+        $stream.Flush()
+    }
+    finally {
+        $stream.Dispose()
+    }
+    Move-Item -LiteralPath $temporaryOutput -Destination $outputPath -Force
+    $outputSize = (Get-Item -LiteralPath $outputPath).Length
+    Write-Host "Built: $outputPath ($outputSize bytes, bundled assets: $totalBytes bytes)"
 }
 finally {
     Pop-Location

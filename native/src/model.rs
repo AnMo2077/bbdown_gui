@@ -5,46 +5,147 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::util::{now_string, unique_destination};
+use winreg::RegKey;
+use winreg::enums::HKEY_CURRENT_USER;
 
-pub const APP_VERSION: &str = "2.3.0";
+pub const APP_VERSION: &str = "2.4.4";
+pub const DEFAULT_DFN_PRIORITY: &str = "8K 超高清,杜比视界,HDR 真彩,4K 超清,1080P 高帧率,1080P 高码率,1080P 高清,720P 高清,480P 清晰,360P 流畅";
 pub const SUPPORT_URL: &str = "https://api2.nzs233.xyz/eat/";
 pub const PROJECT_URL: &str = "https://github.com/AnMo2077/bbdown_gui";
-pub const REMOTE_DATA_URL: &str = "https://api2.nzs233.xyz/bilidown.txt";
 pub const REMOTE_DATA_URL_GITHUB_RAW: &str =
     "https://raw.githubusercontent.com/AnMo2077/bbdown_gui/main/bilidown.txt";
+pub const REGISTRY_KEY: &str = r"Software\AnMokkk_Studio\BiliDownloader";
+const REGISTRY_VALUE: &str = "Config";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MirrorKind {
+    Prefix(&'static str),
+    JsDelivr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GithubMirror {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub kind: MirrorKind,
+}
+
+pub const GITHUB_MIRRORS: &[GithubMirror] = &[
+    GithubMirror {
+        id: "gh-proxy",
+        label: "gh-proxy.com",
+        kind: MirrorKind::Prefix("https://gh-proxy.com/"),
+    },
+    GithubMirror {
+        id: "ghproxy-net",
+        label: "ghproxy.net",
+        kind: MirrorKind::Prefix("https://ghproxy.net/"),
+    },
+    GithubMirror {
+        id: "gh-ddlc",
+        label: "gh.ddlc.top",
+        kind: MirrorKind::Prefix("https://gh.ddlc.top/"),
+    },
+    GithubMirror {
+        id: "ghfile",
+        label: "ghfile.geekertao.top",
+        kind: MirrorKind::Prefix("https://ghfile.geekertao.top/"),
+    },
+    GithubMirror {
+        id: "jsdelivr",
+        label: "jsDelivr CDN",
+        kind: MirrorKind::JsDelivr,
+    },
+    GithubMirror {
+        id: "ghfast",
+        label: "ghfast.top",
+        kind: MirrorKind::Prefix("https://ghfast.top/"),
+    },
+];
+
+pub fn github_mirror(id: &str) -> GithubMirror {
+    let id = id.trim();
+    GITHUB_MIRRORS
+        .iter()
+        .copied()
+        .find(|mirror| mirror.id == id)
+        .unwrap_or(GITHUB_MIRRORS[0])
+}
+
+impl GithubMirror {
+    pub fn manifest_url(self) -> String {
+        self.url_for(REMOTE_DATA_URL_GITHUB_RAW)
+    }
+
+    pub fn url_for(self, raw_url: &str) -> String {
+        let raw_url = raw_url.trim();
+        match self.kind {
+            MirrorKind::Prefix(prefix) => format!("{prefix}{raw_url}"),
+            MirrorKind::JsDelivr => raw_url
+                .strip_prefix("https://raw.githubusercontent.com/")
+                .and_then(|rest| {
+                    let mut parts = rest.splitn(4, '/');
+                    let owner = parts.next()?;
+                    let repo = parts.next()?;
+                    let branch = parts.next()?;
+                    let path = parts.next()?;
+                    Some(format!(
+                        "https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}"
+                    ))
+                })
+                .unwrap_or_else(|| raw_url.to_string()),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateChannel {
-    Domestic,
     GithubRaw,
+    GithubMirror,
+}
+
+impl Default for UpdateChannel {
+    fn default() -> Self {
+        Self::GithubMirror
+    }
 }
 
 impl UpdateChannel {
     pub fn id(self) -> &'static str {
         match self {
-            Self::Domestic => "domestic",
             Self::GithubRaw => "github-raw",
+            Self::GithubMirror => "github-mirror",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Domestic => "国内域名（默认）",
             Self::GithubRaw => "GitHub Raw（备用）",
+            Self::GithubMirror => "GitHub 国内镜像（默认）",
         }
     }
 
-    pub fn url(self) -> &'static str {
+    pub fn url_for_mirror(self, mirror_id: &str) -> String {
         match self {
-            Self::Domestic => REMOTE_DATA_URL,
-            Self::GithubRaw => REMOTE_DATA_URL_GITHUB_RAW,
+            Self::GithubRaw => REMOTE_DATA_URL_GITHUB_RAW.to_string(),
+            Self::GithubMirror => github_mirror(mirror_id).manifest_url(),
         }
     }
 
     pub fn from_value(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
             "github-raw" | "githubraw" | "github" | "raw" => Self::GithubRaw,
-            _ => Self::Domestic,
+            _ => Self::GithubMirror,
+        }
+    }
+
+    /// 国内镜像通道同样通过代理访问更新渠道 JSON，避免更新弹窗再次直连 GitHub。
+    pub fn mirror_url(self, mirror_id: &str, url: &str) -> String {
+        let trimmed = url.trim();
+        if self == Self::GithubMirror && trimmed.starts_with("https://raw.githubusercontent.com/") {
+            github_mirror(mirror_id).url_for(trimmed)
+        } else {
+            trimmed.to_string()
         }
     }
 }
@@ -108,6 +209,8 @@ pub struct Config {
     pub check_video_url: String,
     /// 更新检测使用的唯一通道。
     pub update_channel: String,
+    /// GitHub 国内镜像通道选用的镜像源 id；为空时会在启动时自动测速选择。
+    pub update_mirror: String,
     /// 保留旧 Web UI 或未来版本写入的未知字段，避免原生版保存时丢失。
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -122,7 +225,7 @@ impl Default for Config {
             aria2c_path: String::new(),
             cookie: String::new(),
             access_token: String::new(),
-            use_aria2c: true,
+            use_aria2c: false,
             aria2c_args: "-x16 -s16 -j16 -k5M".into(),
             multi_thread: true,
             encoding_priority: "hevc,avc,av1".into(),
@@ -159,35 +262,66 @@ impl Default for Config {
             log_level: "simple".into(),
             dev_mode: false,
             check_video_url: String::new(),
-            update_channel: UpdateChannel::Domestic.id().into(),
+            update_channel: UpdateChannel::default().id().into(),
+            update_mirror: String::new(),
             extra: BTreeMap::new(),
         }
     }
 }
 
 impl Config {
-    pub fn path(home: &Path) -> PathBuf {
+    fn legacy_path(home: &Path) -> PathBuf {
         home.join("gui_config.json")
     }
 
-    pub fn load(home: &Path) -> Self {
-        let path = Self::path(home);
+    pub fn registry_location() -> &'static str {
+        r"HKCU\Software\AnMokkk_Studio\BiliDownloader"
+    }
+
+    fn read_registry() -> Option<Self> {
+        let key = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(REGISTRY_KEY)
+            .ok()?;
+        let text: String = key.get_value(REGISTRY_VALUE).ok()?;
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+    }
+
+    fn read_legacy_file(path: &Path) -> Option<Self> {
         fs::read_to_string(&path)
             .ok()
             .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default()
     }
 
-    pub fn save(&self, home: &Path) -> Result<(), String> {
-        let path = Self::path(home);
+    pub fn load(home: &Path) -> Self {
+        if let Some(config) = Self::read_registry() {
+            return config;
+        }
+        let mut legacy_paths = vec![Self::legacy_path(home)];
+        if let Some(old_home) = crate::portable::legacy_data_dir() {
+            legacy_paths.push(old_home.join("gui_config.json"));
+        }
+        for path in legacy_paths {
+            if let Some(config) = Self::read_legacy_file(&path) {
+                let _ = config.save(home);
+                return config;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self, _home: &Path) -> Result<(), String> {
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+            .create_subkey(REGISTRY_KEY)
+            .map_err(|error| format!("创建注册表项失败：{error}"))?;
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&path, format!("{text}\n")).map_err(|e| format!("保存设置失败：{e}"))
+        key.set_value(REGISTRY_VALUE, &text)
+            .map_err(|error| format!("保存设置到注册表失败：{error}"))
     }
 
     pub fn work_dir(&self, home: &Path) -> PathBuf {
         let raw = self.work_dir.trim();
         if raw.is_empty() {
-            home.join("Downloads")
+            crate::portable::default_download_dir().unwrap_or_else(|| home.join("Downloads"))
         } else {
             PathBuf::from(raw)
         }
@@ -205,7 +339,16 @@ impl Config {
     pub fn ffmpeg_path(&self, home: &Path) -> PathBuf {
         let raw = self.ffmpeg_path.trim();
         if raw.is_empty() {
-            home.join("ffmpeg.exe")
+            crate::portable::tool_path(home, "ffmpeg.exe")
+        } else {
+            PathBuf::from(raw)
+        }
+    }
+
+    pub fn aria2c_path(&self, home: &Path) -> PathBuf {
+        let raw = self.aria2c_path.trim();
+        if raw.is_empty() {
+            crate::portable::tool_path(home, "aria2c.exe")
         } else {
             PathBuf::from(raw)
         }
@@ -221,6 +364,10 @@ impl Config {
 
     pub fn update_channel(&self) -> UpdateChannel {
         UpdateChannel::from_value(&self.update_channel)
+    }
+
+    pub fn selected_mirror(&self) -> GithubMirror {
+        github_mirror(&self.update_mirror)
     }
 }
 
@@ -416,7 +563,15 @@ pub fn build_args(cfg: &Config, item: &QueueItem, home: &Path) -> Vec<String> {
         args.extend(["-e".into(), encoding.into()]);
     }
 
-    let quality = item.quality.trim();
+    let item_quality = item.quality.trim();
+    let global_quality = cfg.dfn_priority.trim();
+    let quality = if !item_quality.is_empty() {
+        item_quality
+    } else if !global_quality.is_empty() {
+        global_quality
+    } else {
+        DEFAULT_DFN_PRIORITY
+    };
     if !item.audio_mp3 && !quality.is_empty() {
         args.extend(["-q".into(), quality.into()]);
     }
@@ -426,13 +581,19 @@ pub fn build_args(cfg: &Config, item: &QueueItem, home: &Path) -> Vec<String> {
         cfg.work_dir(home).to_string_lossy().into_owned(),
     ]);
 
-    let ffmpeg = cfg.ffmpeg_path.trim();
-    if !ffmpeg.is_empty() {
-        args.extend(["--ffmpeg-path".into(), ffmpeg.into()]);
+    let ffmpeg = cfg.ffmpeg_path(home);
+    if !cfg.ffmpeg_path.trim().is_empty() || ffmpeg.is_file() {
+        args.extend([
+            "--ffmpeg-path".into(),
+            ffmpeg.to_string_lossy().into_owned(),
+        ]);
     }
-    let aria2c = cfg.aria2c_path.trim();
-    if !aria2c.is_empty() {
-        args.extend(["--aria2c-path".into(), aria2c.into()]);
+    let aria2c = cfg.aria2c_path(home);
+    if cfg.use_aria2c && (!cfg.aria2c_path.trim().is_empty() || aria2c.is_file()) {
+        args.extend([
+            "--aria2c-path".into(),
+            aria2c.to_string_lossy().into_owned(),
+        ]);
     }
     if cfg.use_aria2c {
         args.push("--use-aria2c".into());
@@ -898,7 +1059,7 @@ mod tests {
     fn all_pages_is_explicit_and_audio_mp3_disables_quality() {
         let cfg = Config::default();
         let mut item = QueueItem::new(1, "ss5020".into());
-        item.quality = "4K 超高清".into();
+        item.quality = "4K 超清".into();
         item.audio_mp3 = true;
         let args = build_args(&cfg, &item, Path::new("C:/home"));
         assert!(args.windows(2).any(|w| w == ["-p", "ALL"]));
@@ -922,6 +1083,26 @@ mod tests {
             args.windows(2)
                 .any(|pair| pair[0] == "--work-dir" && Path::new(&pair[1]) == work_dir)
         );
+        let automatic = build_args(
+            &cfg,
+            &QueueItem::new(2, "BV1yy".into()),
+            Path::new("C:/home"),
+        );
+        assert!(automatic.windows(2).any(|w| {
+            w[0] == "-q"
+                && w[1]
+                    == "8K 超高清,杜比视界,HDR 真彩,4K 超清,1080P 高帧率,1080P 高码率,1080P 高清,720P 高清,480P 清晰,360P 流畅"
+        }));
+        assert!(cfg.dfn_priority.is_empty());
+
+        let mut manual_cfg = Config::default();
+        manual_cfg.dfn_priority = "720P 高清".into();
+        let manual = build_args(
+            &manual_cfg,
+            &QueueItem::new(3, "BV1zz".into()),
+            Path::new("C:/home"),
+        );
+        assert!(manual.windows(2).any(|w| w == ["-q", "720P 高清"]));
     }
 
     #[test]
@@ -992,18 +1173,45 @@ mod tests {
     }
 
     #[test]
-    fn update_channel_defaults_to_domestic_and_selects_github_raw() {
+    fn update_channel_defaults_to_github_mirror_and_selects_alternatives() {
         let cfg = Config::default();
-        assert_eq!(cfg.update_channel(), UpdateChannel::Domestic);
+        assert_eq!(cfg.update_channel(), UpdateChannel::GithubMirror);
+        assert_eq!(cfg.update_mirror, "");
+        assert_eq!(cfg.selected_mirror().id, "gh-proxy");
         assert_eq!(
             UpdateChannel::from_value("github-raw"),
             UpdateChannel::GithubRaw
         );
-        assert!(UpdateChannel::Domestic.url().contains("api2.nzs233.xyz"));
+        assert_eq!(
+            UpdateChannel::from_value("domestic"),
+            UpdateChannel::GithubMirror
+        );
+        assert_eq!(
+            UpdateChannel::from_value("unknown"),
+            UpdateChannel::GithubMirror
+        );
         assert!(
             UpdateChannel::GithubRaw
-                .url()
+                .url_for_mirror("gh-proxy")
                 .contains("raw.githubusercontent.com")
         );
+        assert_eq!(
+            UpdateChannel::GithubMirror.url_for_mirror("gh-proxy"),
+            format!("https://gh-proxy.com/{REMOTE_DATA_URL_GITHUB_RAW}")
+        );
+        assert_eq!(
+            UpdateChannel::GithubMirror.mirror_url("jsdelivr", REMOTE_DATA_URL_GITHUB_RAW),
+            "https://cdn.jsdelivr.net/gh/AnMo2077/bbdown_gui@main/bilidown.txt"
+        );
+        assert_eq!(
+            UpdateChannel::GithubMirror.mirror_url("gh-proxy", REMOTE_DATA_URL_GITHUB_RAW),
+            format!("https://gh-proxy.com/{REMOTE_DATA_URL_GITHUB_RAW}")
+        );
+        assert_eq!(
+            UpdateChannel::GithubRaw.mirror_url("gh-proxy", REMOTE_DATA_URL_GITHUB_RAW),
+            REMOTE_DATA_URL_GITHUB_RAW
+        );
+        assert!(GITHUB_MIRRORS.len() >= 5);
+        assert_eq!(github_mirror("missing").id, "gh-proxy");
     }
 }

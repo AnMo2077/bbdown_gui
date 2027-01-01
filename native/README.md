@@ -7,22 +7,26 @@
 ## 功能
 
 - **原生桌面窗口**：GPUI Kit 1.2 / GPUI，D3D11 渲染，自定义标题栏与固定左侧导航栏；顶层菜单按旧版 Web UI 恢复为「首页 / 下载 / 登录 / 设置 / 关于」，指标卡不使用柱状“心率图”。
+- **单文件便携版**：`portable` 特性会把 BBDown、ffmpeg 及 DLL、aria2c、curl 追加到 exe 末尾的 overlay，不进入 Windows 启动时加载的镜像段；首次启动先显示准备界面并后台解压到 `%TEMP%\AnMokkk_Studio\BiliDownloader\portable\<版本>`，之后启动直接复用，只需映射小型主程序。所有设置保存到注册表 `HKCU\Software\AnMokkk_Studio\BiliDownloader`，默认下载到系统视频目录的 `BiliDownloaders`。
 - **WinUI 风格动效**：主导航与下载 / 设置二级菜单共用同一套动画：选中胶囊与强调条作为整体以 300ms FastOutSlowIn 曲线滑动，文字颜色 260ms 颜色交叉淡变，页面内容 300ms 向上淡入；指标数字与下载进度条平滑插值。
 - **内部动效帧时钟**：所有界面动效统一通过 `Animation::with_max_fps(180)` 调度，并关闭失焦时的 30fps 降频；由 VSync 按显示器刷新率呈现。该帧时钟只用于内部调度，不在标题栏、侧栏、状态栏或关于页显示。
 - **WinUI 风格主题设置**：浅色 / 深色 / 跟随系统主题预览卡片、12 个预设强调色（每种都有独立的明暗变体）、旧版 `#RRGGBB` 自定义强调色，以及读取 `HKCU\Software\Microsoft\Windows\DWM\AccentColor` 的「跟随 Windows」模式。
 - **强调色全局生效**：导航选中条、按钮、开关、输入光标 / 选区 / 焦点环、进度条与指标卡都会跟随主题色；主按钮前景色按相对亮度自动选择深色或白色文字。
-- **WinUI 风格 ComboBox**：强调色来源与登录日志密度使用自绘 GPUI 下拉控件：4px 圆角触发器、6px 圆角浮层、选中项左侧强调条与点击外部关闭。
-- **下载与队列**：「下载」页内通过二级菜单切换「单个下载 / 下载队列」，不再把队列拆成顶层菜单；支持粘贴单个或多个链接、BV / av / ep / ss 号、b23.tv 短链，以及批量入队、调整顺序、移除、继续下载。
-- **真实进度与日志**：读取 BBDown 的 stdout/stderr，解析百分比与进度条，显示当前进度、最新日志和错误摘要。
+- **WinUI 风格 ComboBox**：强调色来源、登录日志密度、默认清晰度与更新通道使用自绘 GPUI 下拉控件：4px 圆角触发器、6px 圆角浮层、选中项左侧强调条与点击外部关闭。清晰度下拉提供「自动（最高清晰度）」以及 8K 到 360P 的各档位；自动保存为空值，下载时按从高到低的优先级选择当前账号可用的最高清晰度。
+- **清晰度与登录状态**：每次下载前检查登录状态，并把应用验证过的 Cookie（`BBDown.data` 或设置 Cookie）通过 `--cookie` 显式传给 BBDown，避免 BBDown 不读取数据目录凭证而被当作游客；已登录用户可选择 4K / 1080P 及以上。未登录时 Web 接口通常只有 480P，应用会自动改用 TV 接口获得 720P，并在下载页提示登录后可选 1080P 及以上。已登录用户保持 Web 接口，不覆盖用户显式选择的 App / 国际版接口。
+- **稳定下载器**：默认关闭 aria2c，使用 BBDown 内置下载器，避免部分镜像对 aria2c 返回 403 / 连接失败；下载流遇到 CDN 403 或网络中断时，应用会自动重新解析并最多重试 3 轮；仍可在设置中手动启用 aria2c。
+- **下载与队列**：「下载」页内通过二级菜单切换「单个下载 / 下载队列」，不再把队列拆成顶层菜单；单个下载页只接受一条链接，队列页支持批量粘贴 BV / av / ep / ss 号与 b23.tv 短链，以及批量入队、调整顺序、移除、继续下载。
+- **真实进度与日志**：读取 BBDown 的 stdout/stderr，解析百分比与进度条，显示当前进度、最新日志和错误摘要。最新日志固定单行高度、超长内容以省略号结束，面板内滚动而不会压缩裁切文字。
 - **全部分 P 修复保留**：每条任务都显式传入 `-p ALL`，避免 `ss` / 番剧只下载第 1 集。
 - **MP3 模式**：音频下载完成后调用 ffmpeg 转为 MP3，并清理原始音频文件；失败会写入任务消息。
 - **跨盘归集**：下载目录与完成后归集目录不同时，自动移动新媒体文件；跨盘符时回退为复制后删除。
 - **扫码登录**：直接调用 B 站 passport 接口获取二维码，用 Rust 生成矢量二维码矩阵，轮询扫码状态并写入 `BBDown.data`。
 - **登录检测**：只调用 `x/web-interface/nav`，输出关键字段和判断结果；详细 JSON 可在登录页展开。
 - **昵称与会员**：显示昵称、UID、等级、凭证来源和会员标签；会员状态仅来自 nav 的 VIP 字段，**不根据清晰度推断**。
-- **设置**：兼容旧 `gui_config.json` 字段；路径选择、下载引擎、清晰度、编码、接口、Cookie / Token、主题卡片、强调色、日志密度均可配置。
+- **设置**：读写 `HKCU\Software\AnMokkk_Studio\BiliDownloader`，首次启动可从旧 `gui_config.json` 迁移；路径选择、下载引擎、清晰度下拉（自动 / 指定档位）、编码、接口、Cookie / Token、主题卡片、强调色、日志密度均可配置。
+- **最近记录**：单个下载页保留最近下载记录，支持一键清除并同步写入数据目录的历史文件。
 - **深色 / 浅色 / 跟随系统**：侧栏底部按钮可一键切换并保存。
-- **关于与更新**：支持项目、GitHub 仓库、公告 / 日志，以及与旧版一致的版本判断、可选更新弹窗和强制更新阻断逻辑。关于页更新通道为下拉菜单（默认国内域名、备用 GitHub Raw），只使用当前选中的通道；JSON 下载渠道只在更新弹窗出现时展示。
+- **关于与更新**：支持项目、GitHub 仓库、公告 / 日志，以及与旧版一致的版本判断、可选更新弹窗和强制更新阻断逻辑。关于页更新通道为下拉菜单（GitHub Raw（备用）、GitHub 国内镜像（默认）），默认使用国内镜像；国内镜像内置 gh-proxy.com、ghproxy.net、gh.ddlc.top、ghfile.geekertao.top、jsDelivr、ghfast.top 等备选，首次启动会并行测速并停留在结果界面，高亮最快镜像，用户确认或改选后才保存并继续；关于页展示每次测速结果并允许手动切换。JSON 下载渠道只在更新弹窗出现时展示。
 - **本地数据**：无遥测、无账号上传；日志中的 Cookie / Token 会掩码；只保存配置、历史与队列。
 
 ## 更新检测与强制更新
@@ -31,8 +35,9 @@
 - 每次启动都必须重新联网请求远端公告，不读取任何本地更新缓存；公告与 JSON 请求都发送 `Cache-Control: no-store, no-cache, must-revalidate, max-age=0`、`Pragma: no-cache` 与 `Expires: 0`。
 - 启动门禁的加载圆圈、首页 / 关于页「检查更新」按钮在检测中均使用循环旋转的 `Spinner`；检测结束后恢复静态 `RefreshCw` 图标，不会留下持续重绘。
 - 检查完成前只显示启动门禁，不渲染主界面；检查成功后才进入首页，并启动登录检测、`--qr` 扫码登录或 `--start` 队列。主公告接口无法访问时停留在「无法检测更新」门禁；失败页不会自动切换通道，但提供手动「重试」「改用另一个通道重试」和「退出」，必须检测成功才会进入主界面。
-- 关于页「当前通道」使用与设置页相同的 WinUI 下拉控件：默认选择「国内域名（默认）」，备选「GitHub Raw（备用）」。选择写入 `gui_config.json` 的 `update_channel`（`domestic` / `github-raw`），并立即用新通道重新检测。
-- 更新请求只使用当前选中的通道，不会自动回退到另一个通道。选择 GitHub Raw 时只请求 Raw 清单；若镜像未发布导致 403 / 404，检测结果记为失败，清空旧公告、版本信息、日志与更新渠道并显示错误。启动门禁同样严格使用当前选中通道。
+- 关于页「当前通道」使用与设置页相同的 WinUI 下拉控件：默认选择「GitHub 国内镜像（默认）」，备选「GitHub Raw（备用）」。选择写入注册表配置的 `update_channel`（`github-raw` / `github-mirror`）；国内镜像具体使用 `update_mirror` 记录的镜像 id，未测速时为空，首次启动自动测速后写回。
+- 更新请求只使用当前选中的通道，不会自动回退到另一个通道。GitHub Raw 直接请求 Raw 清单；GitHub 国内镜像使用 `update_mirror` 所选镜像代理 Raw 清单，并把 `updatejsonurl` 的 `raw.githubusercontent.com` 地址同样改写为所选镜像。若镜像未发布或代理不可用导致 403 / 404，检测结果记为失败，清空旧公告、版本信息、日志与更新渠道并显示错误。启动门禁同样严格使用当前选中通道。
+- 首次启动测速完成后不会自动进入主页：启动门禁停留在「请确认国内镜像」界面，列出全部镜像的延迟与失败状态，高亮最快镜像；点击其他镜像可改选，点击「使用 … 并继续」后才保存到注册表并开始更新检测。若此时直接关闭程序，则镜像选择不保存，下次启动重新测速。
 - 只有 `prog_ver` 非空且确实高于当前版本时才是可用更新；`update` 去除空白并忽略大小写后等于 `y` 时，才把该可用更新判定为强制更新。
 - 版本相同、更旧或为空时，即使 `update=y` 也不更新、不强制。版本更新但 `update != y` 时为可选更新。
 - `updatejsonurl` 指向的 JSON 渠道只在确实检测到新版本时才读取；关于页不展示这些下载渠道，只显示更新通道下拉菜单。可选 / 强制更新弹窗才显示 JSON 渠道，读取失败时回退默认地址。
@@ -41,23 +46,31 @@
 - 手动「检查更新」不受“已展示”状态限制：可选或强制弹窗都会重新弹出；已是最新时只提示「已是最新版本」；成功启动后的手动检查失败只提示，不会退出。启动阶段的检查失败则阻断启动。
 - 开发参数 `--mock-update optional|forced|latest|failed` 可在不发主公告请求的情况下验证以上流程；其中 `optional` / `forced` 仍会请求真实更新渠道 JSON，用于检查弹窗是否显示 `GitHub Releases(推荐)` 与 `移动云盘(国内用户)`。
 
-GitHub Raw 备用入口：
+更新清单入口（国内镜像包含多个备选）：
 
-- 国内域名：`https://api2.nzs233.xyz/bilidown.txt`
 - GitHub Raw：`https://raw.githubusercontent.com/AnMo2077/bbdown_gui/main/bilidown.txt`
+- GitHub 国内镜像候选：`gh-proxy.com`、`ghproxy.net`、`gh.ddlc.top`、`ghfile.geekertao.top`、`cdn.jsdelivr.net`、`ghfast.top`
 - Raw 镜像文件位于仓库根目录的 `bilidown.txt` 与 `update-links.json`；其中 Raw 清单的 `updatejsonurl` 指向 Raw 版渠道 JSON。两个文件需要提交并推送到 `main` 分支后，备用地址才会生效。
 
 启动检查失败时的门禁界面：
 
 ![启动更新检查失败](../docs/screenshots/native/startup-failed.png)
 
-关于页的更新通道下拉菜单：
-
-![更新通道下拉菜单](../docs/screenshots/native/about-update-channel.png)
-
 GitHub Raw 不可用时的严格失败状态（不显示旧日志）：
 
 ![GitHub Raw 检测失败](../docs/screenshots/native/about-update-failed.png)
+
+GitHub Raw 通过系统代理正常获取公告（2.4.3）：
+
+![GitHub Raw 系统代理](../docs/screenshots/native/github-raw-proxy.png)
+
+首次启动测速完成后停留确认镜像：
+
+![确认国内镜像](../docs/screenshots/native/startup-mirror-confirm.png)
+
+关于页展示测速结果并可手动切换镜像：
+
+![关于页测速结果](../docs/screenshots/native/about-mirror-speedtest.png)
 
 模拟数据下的两个更新弹窗：
 
@@ -77,7 +90,7 @@ GitHub Raw 不可用时的严格失败状态（不显示旧日志）：
 - 浅色主题：与暗色主题共用同一套指标卡、侧栏与表格布局
 - 外观与强调色：WinUI 风格主题卡片、12 色色板、自定义主题色和系统强调色
 
-实机截图中，登录页已与现有 `gui_config.json` 的 Cookie 成功联动并显示昵称 / UID / 大会员标签；扫码接口已成功生成二维码。
+实机截图中，登录页已与现有配置的 Cookie 成功联动并显示昵称 / UID / 大会员标签；扫码接口已成功生成二维码。
 
 ### 主题与强调色
 
@@ -99,23 +112,45 @@ GitHub Raw 不可用时的严格失败状态（不显示旧日志）：
 
 ## 运行
 
+推荐使用单文件便携版：
+
+```powershell
+.\native\dist\BiliDownloader-portable.exe
+```
+
+便携版无需把第三方工具放在 exe 同目录。首次启动会解压内置工具到临时目录，所有设置保存在注册表 `HKCU\Software\AnMokkk_Studio\BiliDownloader`；登录信息、历史和队列保存在 `%LOCALAPPDATA%\AnMokkk_Studio\BiliDownloader`。默认下载目录由系统已知文件夹 `FOLDERID_Videos` 解析为 `Videos\BiliDownloaders`，可在设置中修改。
+
+首次启动准备界面与设置保存提示：
+
+| 准备便携版组件 | 设置已保存 |
+| --- | --- |
+| ![准备便携版组件](../docs/screenshots/native/portable-preparing.png) | ![设置已保存](../docs/screenshots/native/settings-saved-toast.png) |
+
+设置页默认清晰度下拉菜单：
+
+![默认清晰度下拉菜单](../docs/screenshots/native/settings-quality-dropdown.png)
+
+未登录时自动使用 TV 接口下载 720P，运行日志完整单行显示：
+
+![未登录下载 720P 与修复后的日志](../docs/screenshots/native/download-log-720p.png)
+
+已登录账号显式传入 Cookie，自动选择 4K 超清：
+
+![已登录下载 4K 超清与修复后的日志](../docs/screenshots/native/download-log-4k.png)
+
+单个下载页最近记录与清除：
+
+| 清除前 | 清除后 |
+| --- | --- |
+| ![最近记录与清除按钮](../docs/screenshots/native/download-recent-history-clear.png) | ![最近记录已清除](../docs/screenshots/native/download-history-cleared.png) |
+
 在仓库根目录双击 `run_native.bat`，或直接运行：
 
 ```powershell
-.\native\dist\BiliDownloader.exe
+.\native\dist\BiliDownloader-portable.exe
 ```
 
-程序会从以下位置寻找数据目录：
-
-1. 环境变量 `BILIDOWNLOADER_HOME`；
-2. 可执行文件所在目录（如果已有 `BBDown.exe` 或 `gui_config.json`）；
-3. 从可执行文件向上查找包含 `BBDown.exe` 与 `gui_config.json` 的目录；
-4. 当前工作目录；
-5. 最后回退到可执行文件目录。
-
-因此在仓库中放在 `native\dist\` 的可执行文件会使用仓库根目录的 `gui_config.json`、`BBDown.exe`、ffmpeg 与 `Downloads`。 
-
-> 可执行文件本身不含 BBDown / ffmpeg。独立分发到其他目录时，请把 BBDown、ffmpeg 及其 DLL、aria2c / curl 与配置放在同一个程序目录。
+便携版始终使用 `%LOCALAPPDATA%\AnMokkk_Studio\BiliDownloader` 作为数据目录；设置 `BILIDOWNLOADER_HOME` 可覆盖。工具每次启动按需解压到 `%TEMP%\AnMokkk_Studio\BiliDownloader\portable\<版本>`，不会写入数据目录。
 
 ## 构建
 
@@ -129,10 +164,11 @@ GitHub Raw 不可用时的严格失败状态（不显示旧日志）：
 `build.ps1` 会优先复用本机已有的 `.cargo\bin`、`dev\mingw\mingw64\bin`、`dev\rustup\fxc.exe` 与 `dev\bili-gpui-target` 环境。可用环境变量 `MINGW_BIN`、`GPUI_FXC_PATH`、`CARGO_TARGET_DIR` 覆盖。
 
 ```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-binaries.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File native\build.ps1
 ```
 
-脚本会依次运行 28 个单元测试、Release 构建，并复制到 `native\dist\BiliDownloader.exe`。
+脚本会依次运行 30 个单元测试、便携版 Release 构建，再把根目录的 BBDown / ffmpeg / aria2c / curl 及 DLL 追加到 exe 末尾并写入资源尾标，输出 `native\dist\BiliDownloader-portable.exe`。请始终通过 `build.ps1` 生成便携版；直接 `cargo build --features portable` 只得到不含 overlay 的主程序，运行时会提示资源缺失。
 
 只跑测试：
 
@@ -140,17 +176,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native\build.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File native\build.ps1 -TestOnly
 ```
 
-如果本机有 MSVC + Visual Studio Build Tools：
+如果本机有 MSVC + Visual Studio Build Tools（GitHub Actions 使用）：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File native\build.ps1 -Toolchain stable-msvc
-```
-
-也可以直接使用 Cargo：
-
-```powershell
-$env:CARGO_TARGET_DIR = "C:\Users\<you>\dev\bili-gpui-target"
-cargo +stable-gnu build --release --manifest-path native\Cargo.toml
 ```
 
 ## 可选命令行参数
@@ -158,20 +187,20 @@ cargo +stable-gnu build --release --manifest-path native\Cargo.toml
 以下参数用于调试 / 自动化验证，普通使用不需要：
 
 ```powershell
-BiliDownloader.exe --page download --download-tab queue
-BiliDownloader.exe --page login --qr
-BiliDownloader.exe --add "BV1GJ411x7h7" --quality "1080P 高清" --start
-BiliDownloader.exe --add "BV1GJ411x7h7" --quality mp3 --start
-BiliDownloader.exe --frame-benchmark 5
-BiliDownloader.exe --page settings --settings-section credentials
-BiliDownloader.exe --page settings --settings-section credentials --open-select accent
-BiliDownloader.exe --page download --motion-tour
-BiliDownloader.exe --page settings --subnav-tour
-BiliDownloader.exe --page download --subnav-tour
-BiliDownloader.exe --mock-update optional
-BiliDownloader.exe --mock-update forced
-BiliDownloader.exe --mock-update latest
-BiliDownloader.exe --mock-update failed
+BiliDownloader-portable.exe --page download --download-tab queue
+BiliDownloader-portable.exe --page login --qr
+BiliDownloader-portable.exe --add "BV1GJ411x7h7" --quality "1080P 高清" --start
+BiliDownloader-portable.exe --add "BV1GJ411x7h7" --quality mp3 --start
+BiliDownloader-portable.exe --frame-benchmark 5
+BiliDownloader-portable.exe --page settings --settings-section credentials
+BiliDownloader-portable.exe --page settings --settings-section credentials --open-select accent
+BiliDownloader-portable.exe --page download --motion-tour
+BiliDownloader-portable.exe --page settings --subnav-tour
+BiliDownloader-portable.exe --page download --subnav-tour
+BiliDownloader-portable.exe --mock-update optional
+BiliDownloader-portable.exe --mock-update forced
+BiliDownloader-portable.exe --mock-update latest
+BiliDownloader-portable.exe --mock-update failed
 ```
 
 - `--page <home|download|queue|login|settings|about>`：启动页；默认是 `home`，`queue` 为 `download + 下载队列` 的兼容别名。
@@ -183,18 +212,19 @@ BiliDownloader.exe --mock-update failed
 - `--qr`：启动时立即请求登录二维码。
 - `--frame-benchmark <秒>`：连续重绘并统计实际呈现帧率，结果写入 `frame_benchmark.json` 后退出。
 - `--settings-section <paths|download|network|credentials>`：打开设置页时定位到指定分类。
-- `--open-select <accent|log|update>`：自动展开指定的 WinUI 风格下拉框；`accent` / `log` 位于设置页，`update` 位于关于页。
+- `--open-select <accent|log|quality|update>`：自动展开指定的 WinUI 风格下拉框；`accent` / `log` / `quality` 位于设置页，`update` 位于关于页。`quality` 需配合 `--page settings --settings-section download` 使用。
 - `--motion-tour`：每 1.2 秒自动切换下一个页面，循环 20 次，用于截帧检查左侧导航与页面过渡动效。
 - `--subnav-tour`：每 1.2 秒切换当前页面的二级菜单（下载 tab 或设置分类），用于截帧检查二级菜单动画。
 - `--mock-update <optional|forced|latest|failed>`：使用本地模拟远端版本验证更新检测。`optional` 为远端 `9.9.9` + `update=n`，`forced` 为远端 `9.9.9` + `update=y`；两者仍读取真实更新渠道 JSON 以验证弹窗渠道按钮。`latest` 为当前版本 + `update=y`，用于验证同版本即使带强制标记也不弹窗、不强制；`failed` 模拟主更新接口请求失败，用于验证启动门禁和退出。
 
-`--quality` 支持与下载页相同的选项，例如 `8K 超高清`、`4K 超高清`、`1080P 高码率`、`1080P 高清`、`720P 高清`、`480P 清晰`、`360P 流畅`。
+`--quality` 支持与下载页相同的选项，例如 `8K 超高清`、`杜比视界`、`HDR 真彩`、`4K 超清`、`1080P 高帧率`、`1080P 高码率`、`1080P 高清`、`720P 高清`、`480P 清晰`、`360P 流畅`。
 
 ## 代码结构
 
 ```text
 native/
   Cargo.toml             Rust 依赖与 Release 配置
+  build.rs               编译期扫描并生成便携版内嵌清单
   build.ps1             测试 + 构建 + 暂存可执行文件
   README.md             本文件
   src/
@@ -202,37 +232,51 @@ native/
     app.rs              原生界面、页面状态、事件循环与队列调度
     bbdown.rs           BBDown 进程、日志 / 进度、MP3 转换、停止任务
     bili.rs             登录检测、昵称、会员判断、扫码登录、远程更新
+    portable.rs         便携版工具内嵌、TEMP 解压、已知视频目录与持久化数据
     model.rs            兼容配置、队列 / 历史、参数拼装、进度与更新解析
     util.rs             编码自适应、凭证掩码、路径打开、主题检测、剪贴板
 ```
 
 ## 兼容性
 
-- 读取 / 写回现有 `gui_config.json`，未知字段会保留。
+- 所有设置读写 `HKCU\Software\AnMokkk_Studio\BiliDownloader` 的 `Config` 值；首次启动可从旧 `gui_config.json` 自动迁移，未知字段保留。
 - `theme_color` 兼容旧预设名和 `#RGB` / `#RRGGBB` 自定义色；新增 `accent_follow_system` 用于「跟随 Windows」。
 - 读写现有 `download_history.json` 格式。
 - 登录凭证优先读取 `BBDown.data`，其次使用设置里的 Cookie。
 - 原生队列保存在 `native_queue.json`；上次退出时还在下载的任务会转为「已停止」，可手动继续。
-- 远程公告首选接口为 `https://api2.nzs233.xyz/bilidown.txt`，另一内置入口为仓库 `main` 分支的 GitHub Raw 清单；更新渠道读取清单中的 `updatejsonurl`。
-- `gui_config.json` 新增 `update_channel`：缺省或未知值按 `domestic` 处理，`github-raw` 为首选 GitHub Raw。旧配置无需手动迁移。
-- 旧的 Python / Web UI 版本继续保留在 `app/`、`gui.py`、`installer/` 与 `tests/`，但原生版不会启动它，也不参与发布构建和 GitHub 语言统计。
+- 远程公告默认使用 GitHub 国内镜像；此外还有仓库 `main` 分支的 GitHub Raw 清单。国内镜像有多个备选源，测速后自动选用延迟最低的可用镜像；更新渠道读取清单中的 `updatejsonurl`，并同样按所选镜像改写。
+- 注册表配置中的 `update_channel`：缺省、未知值或旧版 `domestic` 均按 `github-mirror` 处理；`github-raw` 为 GitHub Raw，`github-mirror` 为 GitHub 国内镜像。`update_mirror` 保存所选镜像 id；为空时首次启动自动测速。旧配置无需手动迁移。
+- 旧的 Python / Web UI 已从 `main` 移除，原样保存在 `legacy-python-ui` 分支与 Git 历史中，不参与构建、发布和语言统计。
 
 ## 验证记录
 
-- `cargo +stable-gnu test --bin BiliDownloader`：28 / 28 通过。
+- `cargo +stable-gnu test --bin BiliDownloader`：30 / 30 通过。
 - 实机 GPUI 窗口验证：首页、下载（单个下载 / 下载队列）、登录（含已有 Cookie 的昵称 / UID / 大会员检测）、设置、关于均正常渲染。
 - 未登录状态二维码接口验证：成功获取并绘制二维码。
 - 端到端验证：隔离数据目录中通过原生界面队列下载 `BV1GJ411x7h7` 的 MP3，进度显示到 100%，ffmpeg 生成 5,206,582 字节 MP3，队列状态 / 标题 / 输出路径正确。
 - 更新逻辑实测：`--mock-update optional` / `forced` 实际读取远端 JSON，可选与强制弹窗均显示「GitHub Releases(推荐)」与「移动云盘(国内用户)」两个渠道按钮；可选弹窗可稍后关闭并在手动检查时重新弹出，强制弹窗点击背景与按 Esc 后仍保持阻断，点「退出」后进程正常结束；`latest`（同版本 + `update=y`）启动与手动检查均不弹窗，只显示「已是最新版本」。
 - 启动门禁实测：真实联网启动在检查完成后进入首页；`--mock-update failed` 只显示「无法检测更新」及手动「重试 / 改用另一个通道重试 / 退出」按钮，不渲染主界面，点击退出后进程结束。
-- 更新通道实测：关于页下拉框展开显示「国内域名（默认）」与「GitHub Raw（备用）」两个选项；选择 GitHub Raw 后在隔离配置中写入 `"update_channel": "github-raw"` 并立即重新检测。由于 Raw 镜像尚未推送到远端，本次验证显示检测失败、远端版本为「—」，旧公告与更新日志被清空，未从国内域名回退取数据。
-- 通道恢复实测：用 `github-raw` 配置启动并等待 Raw 检查失败，点击「改用国内域名（默认）重试」后配置写回 `domestic`，随后成功进入首页。
+- 更新通道实测：关于页下拉框只显示「GitHub Raw（备用）」与「GitHub 国内镜像（默认）」两个选项；选择 GitHub Raw 后在隔离配置中写入 `"update_channel": "github-raw"` 并立即重新检测。
+- 系统代理实测：系统代理为 `127.0.0.1:7890` 时，应用通过 reqwest `system-proxy` 读取 Windows Internet Settings；2.4.3 使用 `github-raw` 通道启动成功进入关于页，远端版本与更新日志正常显示，不再出现 `error sending request`。
+- 通道恢复实测：启动失败页的「改用……重试」会在 GitHub Raw 与 GitHub 国内镜像之间切换并重新检测；旧 `domestic` 配置按默认国内镜像处理。
 - 加载动效实测：连续截取检测期间的图标帧，圆形刷新图标持续旋转；检测完成后恢复静态图标。
+- 便携版实测：空目录只放 `BiliDownloader-portable.exe` 即可启动；工具解压到临时目录，设置写入注册表 `HKCU\Software\AnMokkk_Studio\BiliDownloader`。默认下载路径正确解析为系统视频目录的 `BiliDownloaders`；在设置中切换主题保存后，重启便携版仍保持已保存的设置。
+- 启动与保存反馈实测：首次启动先显示“正在准备便携版组件”旋转界面，后台解压；设置页点击保存后右下角显示“设置已保存”Toast。
 - 帧率自检仍通过 `--frame-benchmark 5` 写入数据文件（当前显示器约 179.58 fps），仅用于内部核对，界面不显示帧率或技术栈标识。
 - 外观实测：WinUI 风格主题卡片、12 色色板、强调色来源下拉框和 WinUI 弹层均已实机渲染；手动绿色 `#00CC6A` 与「跟随 Windows」系统强调色都能正确应用到按钮、导航与开关。
 - 动效实测：`--motion-tour` 与 `--subnav-tour` 自动轮播并以约 120ms 间隔连续截帧；主导航、下载二级菜单与设置二级菜单的选中胶囊均连续移动，没有选中背景瞬移，文字颜色平滑交叉。
+- 清晰度下拉实测：设置页下拉默认选中「自动（最高清晰度）」，并列出 8K 超高清到 360P 流畅的完整档位；选择 4K / 8K 后注册表 `dfn_priority` 写入对应值，点击「保存设置」后仍保持该值；重新选择「自动」后 `dfn_priority` 写回空字符串，下载时回退到从高到低的清晰度优先级列表。
+- 最近记录实测：单个下载页预置 3 条记录时显示「清除」按钮；点击后列表变为「暂无下载记录」、计数归零、按钮禁用，`download_history.json` 写回 `[]`。
+- 单个下载输入实测：批量粘贴徽标与「每行一个」提示已移除，输入框为单行；单元测试验证多目标文本只保留第一个，下载队列页的批量粘贴保持不变。
+- 下载问题修复实测：隔离环境中不登录下载 `BV1fL2LzgEAX`，应用自动切换到 TV 接口并使用内置下载器，队列状态 `success`，输出 15,088,779 字节的 1280×720 HEVC MP4；当前保存的 `BBDown.data` 已失效（nav 返回 `-101 账号未登录`），未登录时 Web 接口只有 480P 是账号权限限制，登录后才能选择 1080P 及以上。
+- 日志显示实测：当前任务面板显示最新 10 行日志，每行保持 16px 行高且不参与 flex 压缩，中文和数字完整可读；超长行以省略号结束，不再出现只显示半行文字的问题。
+- 便携启动实测：改用以 PE overlay 追加工具资源后，exe 不再把 330MB 工具映射进镜像段；首次启动后重复启动窗口约 0.35 秒可见，5 秒帧率自检 179.8 fps。
+- 已登录 4K 下载实测：把当前有效登录凭证复制到隔离数据目录后下载 `BV1afaEzqEFQ`，应用通过 `--cookie` 显式传入凭证并按 `4K 超清` 名称选择视频流；队列状态 `success`，输出 63,992,806 字节的 4096×1856 HEVC 60fps MP4。此前只选择 480P 的原因是 BBDown 不会自动读取数据目录里的 `BBDown.data`，同时旧的优先列表使用了错误的 `4K 超高清` 名称。
+- CDN 重试实测：BBDown 手动复现时音频流前两次返回 `403 Forbidden`，第 3 次自动解析后成功；应用侧再增加最多 3 轮重新解析重试，并在最终失败时显示 CDN 403 的真实原因，不再误报为 HTTPS 连接失败。最终 2.4.2 本地构建再次下载 `BV1afaEzqEFQ` 成功，输出 63,992,806 字节。
+- GitHub 国内镜像实测：关于页下拉显示「GitHub Raw（备用）」「GitHub 国内镜像（默认）」；清单请求与更新渠道 JSON 均通过所选镜像代理，单元测试验证 Raw URL 会按前缀型镜像或 jsDelivr 规则正确改写。
+- 国内镜像测速实测：全新配置首次启动并行测试 6 个候选镜像，自动高亮延迟最低的 `jsDelivr CDN`，但停留在「请确认国内镜像」界面；未确认前注册表 `update_mirror` 保持为空。点击「使用 jsDelivr CDN 并继续」后才写入 `update_mirror=jsdelivr` 并进入关于页。关于页列出各镜像的延迟与失败状态，`ghfast.top` 显示失败，其余可用镜像可点击手动切换；再次启动直接复用已保存的镜像，不重复测速。
 
 ## 说明
 
-- 发布由 `.github/workflows/build.yml` 在推送 `v*` 标签时自动运行测试、构建，并上传 `BiliDownloader.exe`、`BiliDownloader.exe.md5` 到 GitHub Release；手动触发可填写已有 `release_tag` 发布，留空只上传 Artifact。
+- 发布由 `.github/workflows/build.yml` 在推送 `v*` 标签时自动运行测试，只构建单文件便携版，并上传 `BiliDownloader-portable.exe` 与 `BiliDownloader-portable.exe.md5` 到 GitHub Release；手动触发可填写已有 `release_tag` 发布，留空只上传 Artifact。
 - 项目仅用于学习与个人备份；请只下载你有权保存的内容。

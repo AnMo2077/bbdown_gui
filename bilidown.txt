@@ -1,6 +1,6 @@
-prog_ver=2.3.0
+prog_ver=2.4.4
 ad=沃甘霖酿
-log=2.3.0 更新日志:\n1. 全新原生桌面版（Rust + GPUI Kit）\n2. 下载队列与批量下载管理\n3. MP3 音频转码与跨盘归集\n4. 扫码登录、会员检测与主题设置\n5. 启动更新检测、可选 / 强制更新与双通道切换
+log=2.4.4 更新日志:\n1. 新增多个 GitHub 国内镜像并将国内镜像设为默认更新通道\n2. 首次启动自动测速并选择最快镜像；关于页展示测速结果，可重新测速并手动切换\n3. 更新渠道 JSON 同样走所选镜像，支持 gh-proxy、ghproxy、gh.ddlc、ghfile、jsDelivr 等\n4. 修复应用内请求未走系统代理导致 GitHub Raw 连接失败\n5. 下载显式传入登录 Cookie，支持 4K / 1080P 与 CDN 403 自动重试；日志裁切、内置下载器与便携启动优化保留
 url=https://github.com/AnMo2077/bbdown_gui/releases/latest
 updatejsonurl=https://raw.githubusercontent.com/AnMo2077/bbdown_gui/main/update-links.json
 update=y

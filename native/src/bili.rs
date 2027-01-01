@@ -1,11 +1,11 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::model::{
-    APP_VERSION, Config, PROJECT_URL, RemoteInfo, UpdateChannel, UpdateLink, parse_remote,
-    parse_update_links,
+    APP_VERSION, Config, GITHUB_MIRRORS, PROJECT_URL, RemoteInfo, UpdateChannel, UpdateLink,
+    parse_remote, parse_update_links,
 };
 use crate::util::decode_bytes;
 
@@ -495,8 +495,83 @@ fn fetch_remote_at(url: &str) -> Result<RemoteInfo, String> {
     Ok(parse_remote(&text))
 }
 
-pub fn fetch_remote(channel: UpdateChannel) -> Result<RemoteInfo, String> {
-    fetch_remote_at(channel.url()).map_err(|error| format!("{}：{error}", channel.label()))
+pub fn fetch_remote(channel: UpdateChannel, mirror_id: &str) -> Result<RemoteInfo, String> {
+    fetch_remote_at(&channel.url_for_mirror(mirror_id))
+        .map_err(|error| format!("{}：{error}", channel.label()))
+}
+
+#[derive(Clone, Debug)]
+pub struct MirrorTestResult {
+    pub id: String,
+    pub label: String,
+    pub latency_ms: Option<u64>,
+    pub error: String,
+}
+
+/// 并行探测所有 GitHub 国内镜像，按可用延迟从低到高返回。
+pub fn test_mirrors() -> Vec<MirrorTestResult> {
+    let handles: Vec<_> = GITHUB_MIRRORS
+        .iter()
+        .copied()
+        .map(|mirror| {
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let url = mirror.manifest_url();
+                match probe_mirror(&url) {
+                    Ok(()) => MirrorTestResult {
+                        id: mirror.id.into(),
+                        label: mirror.label.into(),
+                        latency_ms: Some(started.elapsed().as_millis() as u64),
+                        error: String::new(),
+                    },
+                    Err(error) => MirrorTestResult {
+                        id: mirror.id.into(),
+                        label: mirror.label.into(),
+                        latency_ms: None,
+                        error,
+                    },
+                }
+            })
+        })
+        .collect();
+    let mut results: Vec<MirrorTestResult> = handles
+        .into_iter()
+        .filter_map(|handle| handle.join().ok())
+        .collect();
+    results.sort_by_key(|result| {
+        (
+            result.latency_ms.is_none(),
+            result.latency_ms.unwrap_or(u64::MAX),
+        )
+    });
+    results
+}
+
+fn probe_mirror(url: &str) -> Result<(), String> {
+    let client = http_client(Duration::from_secs(6))?;
+    let response = client
+        .get(url)
+        .header(
+            "User-Agent",
+            format!("BiliDownloader/{APP_VERSION} (+{PROJECT_URL})"),
+        )
+        .header(
+            "Cache-Control",
+            "no-store, no-cache, must-revalidate, max-age=0",
+        )
+        .header("Pragma", "no-cache")
+        .header("Expires", "0")
+        .send()
+        .map_err(|e| format!("连接失败：{e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let bytes = response.bytes().map_err(|e| format!("读取失败：{e}"))?;
+    let info = parse_remote(&decode_bytes(&bytes));
+    if info.prog_ver.trim().is_empty() {
+        return Err("清单内容无效".into());
+    }
+    Ok(())
 }
 
 pub fn fetch_update_links(url: &str) -> Result<Vec<UpdateLink>, String> {

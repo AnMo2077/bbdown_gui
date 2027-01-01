@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::fs;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
@@ -8,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::model::{
     Config, QueueItem, QueueStatus, TaskResult, build_args, collect_outputs, parse_progress,
@@ -51,11 +50,60 @@ impl ProcessControl {
 }
 
 pub fn exe_path(home: &Path) -> PathBuf {
-    home.join("BBDown.exe")
+    crate::portable::tool_path(home, "BBDown.exe")
 }
 
 pub fn available(home: &Path) -> bool {
     exe_path(home).is_file()
+}
+
+fn spawn_bbdown(
+    home: &Path,
+    args: &[String],
+    temp_dir: &Path,
+) -> std::io::Result<std::process::Child> {
+    let mut command = Command::new(exe_path(home));
+    if let Some(tools_dir) = crate::portable::tools_dir() {
+        let mut paths = vec![tools_dir.clone()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            command.env("PATH", joined);
+        }
+        let ca_bundle = tools_dir.join("curl-ca-bundle.crt");
+        if ca_bundle.is_file() {
+            command.env("CURL_CA_BUNDLE", ca_bundle);
+        }
+    }
+    command
+        .args(args)
+        .current_dir(home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("TEMP", temp_dir)
+        .env("TMP", temp_dir)
+        .env("DOTNET_CLI_UI_LANGUAGE", "zh-Hans")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+}
+
+fn is_retryable_failure(lines: &[String]) -> bool {
+    let joined = lines.join("\n").to_ascii_lowercase();
+    [
+        "net_http",
+        "ssl_connection",
+        "timed out",
+        "超时",
+        "403",
+        "502",
+        "503",
+        "下载出现异常",
+        "connection reset",
+    ]
+    .iter()
+    .any(|needle| joined.contains(needle))
 }
 
 fn pump_reader<R: Read + Send + 'static>(mut reader: R, tx: mpsc::Sender<String>) {
@@ -96,8 +144,15 @@ fn describe_failure(lines: &[String], return_code: Option<i32>) -> String {
     if joined.contains("UnauthorizedAccess") || joined.contains("IODenied") {
         return "下载失败：临时目录不可写，请检查 TEMP/TMP 环境变量".into();
     }
-    if joined.contains("net_http") || joined.contains("ssl_connection") {
+    if joined.contains("ssl_connection") || joined.to_ascii_lowercase().contains("timed out") {
         return "下载失败：无法与 B 站建立 HTTPS 连接，请检查网络或代理".into();
+    }
+    if joined.contains("net_http_message_not_success") || joined.contains("403") {
+        return "下载失败：B 站 CDN 返回 HTTP 错误（403 Forbidden），多次重试后仍失败，请稍后再试"
+            .into();
+    }
+    if joined.contains("net_http") {
+        return "下载失败：B 站接口返回 HTTP 错误，请稍后再试".into();
     }
     if let Some(line) = lines.iter().rev().find(|line| !line.trim().is_empty()) {
         return format!("下载失败：{}", line.trim());
@@ -241,81 +296,137 @@ pub fn run_task(
     if !available(home) {
         return TaskResult::failed("未找到 BBDown.exe，请确认程序目录完整");
     }
-    let work_dir = cfg.work_dir(home);
-    let _ = fs::create_dir_all(&work_dir);
-    let temp_dir = ensure_temp_dir(home);
-    let args = build_args(cfg, item, home);
     let started_at = chrono::Local::now();
-
-    let mut command = Command::new(exe_path(home));
-    command
-        .args(&args)
-        .current_dir(home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("TEMP", &temp_dir)
-        .env("TMP", &temp_dir)
-        .env("DOTNET_CLI_UI_LANGUAGE", "zh-Hans")
-        .creation_flags(CREATE_NO_WINDOW);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) => return TaskResult::failed(format!("启动 BBDown 失败：{err}")),
-    };
-    control.pid.store(child.id(), Ordering::SeqCst);
-
-    let (line_tx, line_rx) = mpsc::channel::<String>();
-    if let Some(stdout) = child.stdout.take() {
-        let tx = line_tx.clone();
-        pump_reader(stdout, tx);
+    let final_output_dir = cfg.output_dir(home);
+    let _ = fs::create_dir_all(&final_output_dir);
+    let staging = home.join(".bbdown-work").join(format!(
+        "{}-{}",
+        item.id,
+        started_at.format("%Y%m%d-%H%M%S")
+    ));
+    let _ = fs::remove_dir_all(&staging);
+    if let Err(error) = fs::create_dir_all(&staging) {
+        return TaskResult::failed(format!("无法创建下载临时目录：{error}"));
     }
-    if let Some(stderr) = child.stderr.take() {
-        let tx = line_tx.clone();
-        pump_reader(stderr, tx);
+    let temp_dir = ensure_temp_dir(home);
+    let mut run_cfg = cfg.clone();
+    run_cfg.work_dir = staging.to_string_lossy().into_owned();
+    run_cfg.output_dir = final_output_dir.to_string_lossy().into_owned();
+    // BBDown 不会自动读取数据目录里的 BBDown.data；必须显式传入应用验证过的 Cookie，
+    // 否则已登录用户也可能被 BBDown 当作游客，只解析到 480P。
+    let (cookie, _) = crate::bili::read_cookie(home, cfg);
+    if !cookie.is_empty() {
+        run_cfg.cookie = cookie;
     }
-    drop(line_tx);
+    // 未登录时 Web 接口通常只提供 480P；自动改用 TV 接口可拿到 720P。
+    // 已登录用户保持原有 Web 接口，以免 TV 接口缺少网页登录态而降低可选清晰度。
+    if !run_cfg.use_tv_api && !run_cfg.use_app_api && !run_cfg.use_intl_api {
+        let account = crate::bili::check_login(home, cfg);
+        if !account.logged_in {
+            run_cfg.use_tv_api = true;
+            on_log(
+                "未检测到有效登录，已自动改用 TV 接口（最高 720P；登录后可下载 1080P 及以上）"
+                    .into(),
+            );
+        }
+    }
+    let args = build_args(&run_cfg, item, home);
 
-    let mut lines: VecDeque<String> = VecDeque::new();
+    const MAX_ATTEMPTS: usize = 3;
     let mut last_progress: Option<u8> = None;
-    for raw_line in line_rx {
-        let line = mask_secrets(&raw_line);
-        if let Some(percent) = parse_progress(&raw_line) {
-            if last_progress != Some(percent) {
-                last_progress = Some(percent);
-                on_progress(percent);
-            }
-        }
-        on_log(line.clone());
-        lines.push_back(line);
-        while lines.len() > 400 {
-            lines.pop_front();
-        }
-    }
-    let status = child.wait();
-    control.pid.store(0, Ordering::SeqCst);
+    let mut attempt_lines: Vec<String> = Vec::new();
+    let mut failure: Option<(Vec<String>, Option<i32>)> = None;
 
-    if control.is_stopped() {
-        return TaskResult {
-            status: QueueStatus::Stopped,
-            message: "已停止下载".into(),
-            output_file: String::new(),
-            output_dir: String::new(),
+    for attempt in 1..=MAX_ATTEMPTS {
+        if control.is_stopped() {
+            let _ = fs::remove_dir_all(&staging);
+            return TaskResult {
+                status: QueueStatus::Stopped,
+                message: "已停止下载".into(),
+                output_file: String::new(),
+                output_dir: String::new(),
+            };
+        }
+        let mut child = match spawn_bbdown(home, &args, &temp_dir) {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging);
+                return TaskResult::failed(format!("启动 BBDown 失败：{err}"));
+            }
         };
+        control.pid.store(child.id(), Ordering::SeqCst);
+
+        let (line_tx, line_rx) = mpsc::channel::<String>();
+        if let Some(stdout) = child.stdout.take() {
+            pump_reader(stdout, line_tx.clone());
+        }
+        if let Some(stderr) = child.stderr.take() {
+            pump_reader(stderr, line_tx.clone());
+        }
+        drop(line_tx);
+
+        attempt_lines.clear();
+        for raw_line in line_rx {
+            let line = mask_secrets(&raw_line);
+            if let Some(percent) = parse_progress(&raw_line) {
+                if last_progress != Some(percent) {
+                    last_progress = Some(percent);
+                    on_progress(percent);
+                }
+            }
+            on_log(line.clone());
+            attempt_lines.push(line);
+        }
+        let status = child.wait();
+        control.pid.store(0, Ordering::SeqCst);
+
+        if control.is_stopped() {
+            let _ = fs::remove_dir_all(&staging);
+            return TaskResult {
+                status: QueueStatus::Stopped,
+                message: "已停止下载".into(),
+                output_file: String::new(),
+                output_dir: String::new(),
+            };
+        }
+        let Ok(status) = status else {
+            let _ = fs::remove_dir_all(&staging);
+            return TaskResult::failed("等待 BBDown 退出失败");
+        };
+        if status.success() {
+            break;
+        }
+        if is_retryable_failure(&attempt_lines) && attempt < MAX_ATTEMPTS {
+            on_log(format!(
+                "下载流被中断（第 {attempt}/{MAX_ATTEMPTS} 次尝试），3 秒后重新解析并自动重试…"
+            ));
+            on_progress(0);
+            thread::sleep(Duration::from_secs(3));
+            if control.is_stopped() {
+                let _ = fs::remove_dir_all(&staging);
+                return TaskResult {
+                    status: QueueStatus::Stopped,
+                    message: "已停止下载".into(),
+                    output_file: String::new(),
+                    output_dir: String::new(),
+                };
+            }
+            continue;
+        }
+        failure = Some((attempt_lines.clone(), status.code()));
+        break;
     }
-    let Ok(status) = status else {
-        return TaskResult::failed("等待 BBDown 退出失败");
-    };
-    if !status.success() {
-        return TaskResult::failed(describe_failure(
-            &lines.iter().cloned().collect::<Vec<_>>(),
-            status.code(),
-        ));
+
+    if let Some((lines, code)) = failure {
+        let message = describe_failure(&lines, code);
+        let _ = fs::remove_dir_all(&staging);
+        return TaskResult::failed(message);
     }
 
     on_progress(100);
     let mut message = "下载完成".to_string();
     if item.audio_mp3 {
-        let (ok, attempted) = convert_audio_files(home, cfg, started_at, on_log);
+        let (ok, attempted) = convert_audio_files(home, &run_cfg, started_at, on_log);
         if !ok {
             message = "下载完成，但 MP3 转换失败（请检查 ffmpeg）".into();
         } else if attempted {
@@ -324,7 +435,8 @@ pub fn run_task(
             message = "下载完成 · 未发现需要转换的新音频".into();
         }
     }
-    let (output_file, output_dir) = collect_outputs(cfg, home, started_at);
+    let (output_file, output_dir) = collect_outputs(&run_cfg, home, started_at);
+    let _ = fs::remove_dir_all(&staging);
     if item.open_folder && !output_dir.is_empty() {
         let _ = open_dir(Path::new(&output_dir));
     }
@@ -358,8 +470,13 @@ mod tests {
         assert!(describe_failure(&lines, Some(1)).contains("临时目录不可写"));
         let lines = vec!["net_http_ssl_connection_failed".to_string()];
         assert!(describe_failure(&lines, Some(1)).contains("HTTPS"));
+        let lines =
+            vec!["net_http_message_not_success_statuscode_reason, 403, Forbidden".to_string()];
+        assert!(describe_failure(&lines, Some(1)).contains("403"));
+        assert!(is_retryable_failure(&lines));
         let lines = vec!["第一行".to_string(), "最后一行".to_string()];
         assert_eq!(describe_failure(&lines, Some(9)), "下载失败：最后一行");
+        assert!(!is_retryable_failure(&lines));
     }
 
     #[test]

@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "发布标签（如 v2.3.0）；留空则只上传 Artifact，不发布 Release"
+        description: "发布标签（如 v2.4.4）；留空则只上传 Artifact，不发布 Release"
         required: false
         type: string
 
@@ -17,7 +17,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.event_name }}-${{ github.ref }}-${{ inputs.release_tag || 'default' }}
   cancel-in-progress: true
 
 env:
@@ -38,6 +38,18 @@ jobs:
         with:
           workspaces: native
           cache-on-failure: true
+
+      - name: Cache third-party binaries
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: binaries-${{ hashFiles('scripts/fetch-binaries.ps1') }}
+          restore-keys: binaries-
+
+      - name: Fetch bundled binaries
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/fetch-binaries.ps1
 
       - name: Check Rust toolchain
         shell: pwsh
@@ -94,7 +106,7 @@ jobs:
           }
           Write-Host "Version verified: $env:RELEASE_TAG / $cargoVersion"
 
-      - name: Build and test native application
+      - name: Build and test portable native application
         shell: pwsh
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File ./native/build.ps1 -Toolchain stable-msvc
@@ -102,40 +114,47 @@ jobs:
       - name: Generate MD5 and release notes
         shell: pwsh
         run: |
-          $exe = "native/dist/BiliDownloader.exe"
-          if (-not (Test-Path -LiteralPath $exe)) {
-            throw "Build output not found: $exe"
-          }
-          $md5 = (Get-FileHash -LiteralPath $exe -Algorithm MD5).Hash.ToLowerInvariant()
-          "$md5  BiliDownloader.exe" |
-            Set-Content -LiteralPath "$exe.md5" -Encoding ascii
           $label = if ($env:GITHUB_REF_TYPE -eq "tag") {
             $env:GITHUB_REF_NAME
           } else {
             $env:GITHUB_SHA.Substring(0, 7)
           }
-          $body = @(
+          $bodyLines = @(
             "BiliDownloader $label"
             ""
             "Windows x64 原生版自动构建。"
             ""
-            "- 文件：BiliDownloader.exe"
-            "- MD5：$md5"
-            "- 校验文件：BiliDownloader.exe.md5"
+            "单文件便携版已内嵌 BBDown、ffmpeg 及 DLL、aria2c、curl，无需手工放置外部工具。"
             ""
-            "提交：$($env:GITHUB_SHA)"
-          ) -join "`n"
+          )
+          $md5Values = @()
+          foreach ($asset in @(
+            @{ Name = "BiliDownloader-portable.exe"; Label = "便携版（单文件）" }
+          )) {
+            $path = "native/dist/$($asset.Name)"
+            if (-not (Test-Path -LiteralPath $path)) {
+              throw "Build output not found: $path"
+            }
+            $md5 = (Get-FileHash -LiteralPath $path -Algorithm MD5).Hash.ToLowerInvariant()
+            "$md5  $($asset.Name)" |
+              Set-Content -LiteralPath "$path.md5" -Encoding ascii
+            $bodyLines += "- $($asset.Label)：$($asset.Name)（MD5：$md5）"
+            $md5Values += "$($asset.Name)=$md5"
+          }
+          $bodyLines += @("", "提交：$($env:GITHUB_SHA)")
+          $body = $bodyLines -join "`n"
           $body | Set-Content -LiteralPath "native/dist/release-body.md" -Encoding utf8
-          "ASSET_MD5=$md5" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "MD5: $md5"
+          "ASSET_MD5=$($md5Values -join ';')" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "MD5: $($md5Values -join '; ')"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BiliDownloader-native
+          name: BiliDownloader-portable
           path: |
-            native/dist/BiliDownloader.exe
-            native/dist/BiliDownloader.exe.md5
+            native/dist/BiliDownloader-portable.exe
+            native/dist/BiliDownloader-portable.exe.md5
           if-no-files-found: error
           retention-days: 14
 
@@ -147,8 +166,8 @@ jobs:
           name: BiliDownloader ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
           body_path: native/dist/release-body.md
           files: |
-            native/dist/BiliDownloader.exe
-            native/dist/BiliDownloader.exe.md5
+            native/dist/BiliDownloader-portable.exe
+            native/dist/BiliDownloader-portable.exe.md5
           overwrite_files: true
           draft: false
           prerelease: false

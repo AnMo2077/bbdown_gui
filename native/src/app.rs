@@ -24,14 +24,18 @@ use gpui_kit::*;
 use crate::bbdown::{self, ProcessControl};
 use crate::bili::{self, AccountInfo, QrState};
 use crate::model::{
-    APP_VERSION, Config, HistoryEntry, PROJECT_URL, QueueItem, QueueStatus, RemoteInfo,
-    SUPPORT_URL, TaskResult, UpdateChannel, UpdateLink, normalize_targets, version_is_newer,
+    APP_VERSION, Config, DEFAULT_DFN_PRIORITY, HistoryEntry, PROJECT_URL, QueueItem, QueueStatus,
+    RemoteInfo, SUPPORT_URL, TaskResult, UpdateChannel, UpdateLink, normalize_targets,
+    version_is_newer,
 };
 use crate::util;
 
 const QUALITY_VALUES: &[(&str, &str)] = &[
     ("8K 超高清", "8K"),
-    ("4K 超高清", "4K"),
+    ("杜比视界", "杜比"),
+    ("HDR 真彩", "HDR"),
+    ("4K 超清", "4K"),
+    ("1080P 高帧率", "1080P60"),
     ("1080P 高码率", "1080P+"),
     ("1080P 高清", "1080P"),
     ("720P 高清", "720P"),
@@ -148,6 +152,7 @@ enum SelectKind {
     AccentSource,
     LogLevel,
     UpdateChannel,
+    QualityPriority,
 }
 
 fn rgb8(r: u8, g: u8, b: u8) -> Rgba {
@@ -597,11 +602,16 @@ fn should_load_update_links(remote: &RemoteInfo, current: &str) -> bool {
     update_status(remote, current).available && !remote.update_json_url.trim().is_empty()
 }
 
-fn load_update_links(remote: &RemoteInfo) -> (Vec<UpdateLink>, String) {
+fn load_update_links(
+    remote: &RemoteInfo,
+    channel: UpdateChannel,
+    mirror_id: &str,
+) -> (Vec<UpdateLink>, String) {
     if !should_load_update_links(remote, APP_VERSION) {
         return (Vec::new(), String::new());
     }
-    match bili::fetch_update_links(&remote.update_json_url) {
+    let url = channel.mirror_url(mirror_id, &remote.update_json_url);
+    match bili::fetch_update_links(&url) {
         Ok(links) => (links, String::new()),
         Err(error) => (Vec::new(), error),
     }
@@ -660,6 +670,14 @@ enum UiEvent {
         result: Result<RemotePayload, String>,
         manual: bool,
     },
+    MirrorTested {
+        results: Vec<bili::MirrorTestResult>,
+        fetch_after: bool,
+        confirm_before_fetch: bool,
+    },
+    PortableReady {
+        result: Result<(), String>,
+    },
     PickedSetting {
         field: SettingField,
         path: PathBuf,
@@ -685,6 +703,7 @@ pub struct AppView {
     accent_select_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     log_select_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     update_channel_select_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    dfn_priority_select_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     dark: bool,
     display_hz: f32,
     // 队列与下载
@@ -705,12 +724,19 @@ pub struct AppView {
     benchmark_seconds: f32,
     active_logs: Vec<String>,
     status_message: String,
+    toast_message: Option<String>,
+    toast_error: bool,
+    toast_serial: u64,
     history: Vec<HistoryEntry>,
     // 远程
     startup_state: StartupState,
+    portable_ready: bool,
     remote: RemoteInfo,
     remote_loading: bool,
     remote_check_hint: String,
+    mirror_tests: Vec<bili::MirrorTestResult>,
+    mirror_testing: bool,
+    mirror_confirm_pending: bool,
     update_dialog: Option<UpdateDialogKind>,
     forced_update_shown: bool,
     optional_update_shown: bool,
@@ -732,7 +758,7 @@ pub struct AppView {
     form_quality: String,
     form_mp3: bool,
     form_video_only: bool,
-    url_input: Entity<TextareaState>,
+    url_input: Entity<InputState>,
     queue_input: Entity<TextareaState>,
     page_input: Entity<InputState>,
     // 设置输入
@@ -742,7 +768,6 @@ pub struct AppView {
     aria2c_input: Entity<InputState>,
     aria2_args_input: Entity<InputState>,
     encoding_input: Entity<InputState>,
-    dfn_input: Entity<InputState>,
     file_pattern_input: Entity<InputState>,
     multi_pattern_input: Entity<InputState>,
     delay_input: Entity<InputState>,
@@ -765,6 +790,9 @@ fn resolve_home() -> PathBuf {
         if !path.is_empty() {
             return PathBuf::from(path);
         }
+    }
+    if let Some(dir) = crate::portable::data_dir() {
+        return dir;
     }
     let exe_dir = std::env::current_exe()
         .ok()
@@ -875,6 +903,7 @@ impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let home = resolve_home();
         let config = Config::load(&home);
+        let default_work_dir = config.work_dir(&home);
         let queue = crate::model::load_queue(&home);
         let history = crate::model::load_history(&home);
         let next_id = queue.iter().map(|item| item.id).max().unwrap_or(0) + 1;
@@ -896,9 +925,8 @@ impl AppView {
             .clamp(0.5, 30.0);
 
         let url_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("粘贴 B 站链接，每行一个；支持 BV / av / ep / ss 号与 b23.tv 短链")
-                .auto_grow(3, 6)
+            InputState::new(window, cx)
+                .placeholder("粘贴 B 站链接；支持 BV / av / ep / ss 号与 b23.tv 短链")
         });
         let queue_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -909,7 +937,7 @@ impl AppView {
 
         let work_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("留空：程序目录/Downloads")
+                .placeholder(format!("留空：{}", default_work_dir.display()))
                 .default_value(config.work_dir.clone())
         });
         let output_input = cx.new(|cx| {
@@ -919,12 +947,12 @@ impl AppView {
         });
         let ffmpeg_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("留空：程序目录/ffmpeg.exe")
+                .placeholder("留空：自动使用内置或程序目录 ffmpeg.exe")
                 .default_value(config.ffmpeg_path.clone())
         });
         let aria2c_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("留空：由 BBDown 查找 aria2c")
+                .placeholder("留空：自动使用内置或程序目录 aria2c.exe")
                 .default_value(config.aria2c_path.clone())
         });
         let aria2_args_input = cx.new(|cx| {
@@ -936,11 +964,6 @@ impl AppView {
             InputState::new(window, cx)
                 .placeholder("hevc,avc,av1")
                 .default_value(config.encoding_priority.clone())
-        });
-        let dfn_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("留空：自动选择清晰度")
-                .default_value(config.dfn_priority.clone())
         });
         let file_pattern_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1016,6 +1039,7 @@ impl AppView {
             accent_select_bounds: Rc::new(RefCell::new(None)),
             log_select_bounds: Rc::new(RefCell::new(None)),
             update_channel_select_bounds: Rc::new(RefCell::new(None)),
+            dfn_priority_select_bounds: Rc::new(RefCell::new(None)),
             dark,
             display_hz,
             queue,
@@ -1035,11 +1059,18 @@ impl AppView {
             benchmark_seconds,
             active_logs: Vec::new(),
             status_message: "就绪 · 粘贴链接开始下载".into(),
+            toast_message: None,
+            toast_error: false,
+            toast_serial: 0,
             history,
             startup_state: StartupState::Checking,
+            portable_ready: !crate::portable::requires_extraction(),
             remote: RemoteInfo::default(),
             remote_loading: false,
             remote_check_hint: String::new(),
+            mirror_tests: Vec::new(),
+            mirror_testing: false,
+            mirror_confirm_pending: false,
             update_dialog: None,
             forced_update_shown: false,
             optional_update_shown: false,
@@ -1068,7 +1099,6 @@ impl AppView {
             aria2c_input,
             aria2_args_input,
             encoding_input,
-            dfn_input,
             file_pattern_input,
             multi_pattern_input,
             delay_input,
@@ -1106,6 +1136,7 @@ impl AppView {
                 "accent" => Some(SelectKind::AccentSource),
                 "log" => Some(SelectKind::LogLevel),
                 "update" => Some(SelectKind::UpdateChannel),
+                "quality" => Some(SelectKind::QualityPriority),
                 _ => None,
             }
         }) {
@@ -1130,8 +1161,58 @@ impl AppView {
         if cli_flag("--subnav-tour") {
             view.start_subnav_tour(window, cx);
         }
-        view.fetch_remote_async(false, cx);
+        if crate::portable::requires_extraction() {
+            view.start_portable_setup(cx);
+        } else {
+            view.begin_startup_network(cx);
+        }
         view
+    }
+
+    fn start_portable_setup(&mut self, cx: &mut Context<Self>) {
+        self.portable_ready = false;
+        self.startup_state = StartupState::Checking;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = crate::portable::extract_tools();
+            let _ = tx.send(UiEvent::PortableReady { result });
+        });
+        cx.notify();
+    }
+
+    fn begin_startup_network(&mut self, cx: &mut Context<Self>) {
+        if self.config.update_channel() == UpdateChannel::GithubMirror
+            && self.config.update_mirror.trim().is_empty()
+        {
+            self.start_mirror_test_async(true, true, cx);
+        } else {
+            self.fetch_remote_async(false, cx);
+        }
+    }
+
+    fn start_mirror_test_async(
+        &mut self,
+        fetch_after: bool,
+        confirm_before_fetch: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mirror_testing {
+            return;
+        }
+        self.mirror_testing = true;
+        self.mirror_confirm_pending = false;
+        self.mirror_tests.clear();
+        self.status_message = "正在测速 GitHub 国内镜像…".into();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let results = bili::test_mirrors();
+            let _ = tx.send(UiEvent::MirrorTested {
+                results,
+                fetch_after,
+                confirm_before_fetch,
+            });
+        });
+        cx.notify();
     }
 
     fn spawn_event_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1392,6 +1473,61 @@ impl AppView {
                 UiEvent::Remote { result, manual } => {
                     self.handle_remote_result(result, manual, cx);
                 }
+                UiEvent::MirrorTested {
+                    results,
+                    fetch_after,
+                    confirm_before_fetch,
+                } => {
+                    self.mirror_testing = false;
+                    self.mirror_tests = results;
+                    let best = self
+                        .mirror_tests
+                        .iter()
+                        .filter_map(|result| {
+                            result
+                                .latency_ms
+                                .map(|latency| (latency, result.id.clone(), result.label.clone()))
+                        })
+                        .min_by_key(|(latency, _, _)| *latency);
+                    if let Some((latency, id, label)) = best {
+                        self.config.update_mirror = id;
+                        if confirm_before_fetch {
+                            self.mirror_confirm_pending = true;
+                            self.status_message = format!(
+                                "测速完成，最快镜像：{label}（{latency} ms），请确认后继续"
+                            );
+                        } else {
+                            let save_error = self.config.save(&self.home).err();
+                            self.status_message =
+                                format!("已自动选择最快镜像：{label}（{latency} ms）");
+                            if let Some(error) = save_error {
+                                self.status_message = error;
+                            }
+                        }
+                    } else {
+                        self.status_message = "国内镜像测速均失败，请检查网络后重试".into();
+                        if confirm_before_fetch {
+                            self.mirror_confirm_pending = true;
+                        }
+                    }
+                    if !confirm_before_fetch
+                        && fetch_after
+                        && self.config.update_channel() == UpdateChannel::GithubMirror
+                    {
+                        self.fetch_remote_async(false, cx);
+                    }
+                    cx.notify();
+                }
+                UiEvent::PortableReady { result } => match result {
+                    Ok(()) => {
+                        self.portable_ready = true;
+                        self.begin_startup_network(cx);
+                    }
+                    Err(error) => {
+                        self.portable_ready = false;
+                        self.startup_state = StartupState::Failed(error);
+                    }
+                },
                 UiEvent::PickedSetting { field, path } => {
                     let value = path.to_string_lossy().into_owned();
                     match field {
@@ -1413,9 +1549,12 @@ impl AppView {
                 UiEvent::Clipboard { target, text } => {
                     if !text.is_empty() {
                         match target {
-                            ClipboardTarget::Url => self.url_input.update(cx, |state, cx| {
-                                state.set_value(text, window, cx);
-                            }),
+                            ClipboardTarget::Url => {
+                                let single = single_target(&text);
+                                self.url_input.update(cx, |state, cx| {
+                                    state.set_value(single, window, cx);
+                                });
+                            }
                             ClipboardTarget::Queue => self.queue_input.update(cx, |state, cx| {
                                 state.set_value(text, window, cx);
                             }),
@@ -1522,8 +1661,10 @@ impl AppView {
                         self.remote_check_hint.clear();
                     }
                     let tx = self.tx.clone();
+                    let channel = self.config.update_channel();
+                    let mirror_id = self.config.update_mirror.clone();
                     thread::spawn(move || {
-                        let (links, links_error) = load_update_links(&info);
+                        let (links, links_error) = load_update_links(&info, channel, &mirror_id);
                         let result = Ok(RemotePayload {
                             info,
                             links,
@@ -1549,15 +1690,17 @@ impl AppView {
             }
         }
         let preferred_channel = self.config.update_channel();
+        let preferred_mirror = self.config.selected_mirror().id.to_string();
         self.remote_loading = true;
         if manual {
             self.remote_check_hint.clear();
         }
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = match bili::fetch_remote(preferred_channel) {
+            let result = match bili::fetch_remote(preferred_channel, &preferred_mirror) {
                 Ok(info) => {
-                    let (links, links_error) = load_update_links(&info);
+                    let (links, links_error) =
+                        load_update_links(&info, preferred_channel, &preferred_mirror);
                     Ok(RemotePayload {
                         info,
                         links,
@@ -1814,9 +1957,15 @@ impl AppView {
         let raw = if from_queue_page {
             self.queue_input.read(cx).value().to_string()
         } else {
-            self.url_input.read(cx).value().to_string()
+            single_target(&self.url_input.read(cx).value())
         };
-        let added = self.add_urls(&raw, !start_now, start_now, start_now, cx);
+        if start_now {
+            let targets = normalize_targets(&raw);
+            self.queue
+                .retain(|item| !targets.iter().any(|url| url == &item.url));
+            self.persist_queue();
+        }
+        let added = self.add_urls(&raw, true, start_now, start_now, cx);
         if added == 0 {
             cx.notify();
             return;
@@ -2077,6 +2226,16 @@ impl AppView {
         cx.notify();
     }
 
+    fn clear_history(&mut self, cx: &mut Context<Self>) {
+        if self.history.is_empty() {
+            return;
+        }
+        self.history.clear();
+        crate::model::save_history(&self.home, &self.history);
+        self.status_message = "已清除最近记录".into();
+        cx.notify();
+    }
+
     fn open_output(&mut self, cx: &mut Context<Self>) {
         let candidate =
             self.active_index
@@ -2114,7 +2273,34 @@ impl AppView {
         cx.notify();
     }
 
-    fn save_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn show_toast(
+        &mut self,
+        message: impl Into<String>,
+        error: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_message = Some(message.into());
+        self.toast_error = error;
+        self.toast_serial = self.toast_serial.wrapping_add(1);
+        let serial = self.toast_serial;
+        let entity = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2400))
+                .await;
+            let _ = entity.update_in(cx, |view, _window, cx| {
+                if view.toast_serial == serial {
+                    view.toast_message = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let old_cookie = self.config.cookie.clone();
         let old_token = self.config.access_token.clone();
         let get = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
@@ -2124,7 +2310,6 @@ impl AppView {
         self.config.aria2c_path = get(&self.aria2c_input);
         self.config.aria2c_args = get(&self.aria2_args_input);
         self.config.encoding_priority = get(&self.encoding_input);
-        self.config.dfn_priority = get(&self.dfn_input);
         self.config.file_pattern = get(&self.file_pattern_input);
         self.config.multi_file_pattern = get(&self.multi_pattern_input);
         self.config.delay_per_page = get(&self.delay_input);
@@ -2141,13 +2326,17 @@ impl AppView {
                 self.dark = self.config.dark();
                 self.apply_component_theme(cx);
                 self.status_message = "设置已保存".into();
+                self.show_toast("设置已保存", false, window, cx);
                 let credentials_changed =
                     old_cookie != self.config.cookie || old_token != self.config.access_token;
                 if credentials_changed {
                     self.check_login_async(cx);
                 }
             }
-            Err(error) => self.status_message = error,
+            Err(error) => {
+                self.status_message = error.clone();
+                self.show_toast(error, true, window, cx);
+            }
         }
         cx.notify();
     }
@@ -2268,10 +2457,90 @@ impl AppView {
         self.remote_check_hint.clear();
         self.update_dialog = None;
         self.status_message = format!("更新通道已切换为{}，正在重新检测", channel.label());
+        if channel == UpdateChannel::GithubMirror && self.config.update_mirror.trim().is_empty() {
+            self.status_message = "正在测速 GitHub 国内镜像，完成后自动选择最快镜像".into();
+            self.start_mirror_test_async(true, false, cx);
+            if let Some(error) = save_error {
+                self.status_message = error;
+            }
+            cx.notify();
+            return;
+        }
         self.fetch_remote_async(true, cx);
         if let Some(error) = save_error {
             self.status_message = error;
         }
+        cx.notify();
+    }
+
+    fn set_update_mirror(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mirror = crate::model::github_mirror(id);
+        self.open_select = None;
+        if self.config.update_mirror == mirror.id {
+            cx.notify();
+            return;
+        }
+        self.config.update_mirror = mirror.id.to_string();
+        let save_error = self.config.save(&self.home).err();
+        self.status_message = format!("已选择国内镜像：{}", mirror.label);
+        if let Some(error) = save_error {
+            self.status_message = error;
+        }
+        if self.config.update_channel() == UpdateChannel::GithubMirror {
+            self.remote_check_hint.clear();
+            self.update_links.clear();
+            self.update_links_error.clear();
+            self.update_dialog = None;
+            self.fetch_remote_async(true, cx);
+        }
+        cx.notify();
+    }
+
+    fn select_startup_mirror(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mirror = crate::model::github_mirror(id);
+        self.config.update_mirror = mirror.id.to_string();
+        self.status_message = format!("已选择 {}，请点击确认继续", mirror.label);
+        cx.notify();
+    }
+
+    fn confirm_startup_mirror(&mut self, cx: &mut Context<Self>) {
+        if !self.mirror_confirm_pending {
+            return;
+        }
+        self.mirror_confirm_pending = false;
+        let save_error = self.config.save(&self.home).err();
+        if let Some(error) = save_error {
+            self.status_message = error;
+        } else {
+            self.status_message =
+                format!("已确认国内镜像：{}", self.config.selected_mirror().label);
+        }
+        self.fetch_remote_async(false, cx);
+        cx.notify();
+    }
+
+    fn set_quality_priority(&mut self, value: &str, cx: &mut Context<Self>) {
+        let selected = if value == "auto" { "" } else { value };
+        let next = if selected.trim().is_empty() {
+            String::new()
+        } else {
+            selected.to_string()
+        };
+        self.open_select = None;
+        if self.config.dfn_priority == next {
+            cx.notify();
+            return;
+        }
+        self.config.dfn_priority = next;
+        let message = if self.config.dfn_priority.is_empty() {
+            "默认清晰度已设置为自动（最高清晰度）".to_string()
+        } else {
+            format!("默认清晰度已设置为{}", self.config.dfn_priority.as_str())
+        };
+        self.status_message = match self.config.save(&self.home) {
+            Ok(()) => message,
+            Err(error) => error,
+        };
         cx.notify();
     }
 
@@ -2288,7 +2557,11 @@ impl AppView {
         self.optional_update_shown = false;
         self.startup_state = StartupState::Checking;
         self.status_message = format!("正在通过{}检测更新", channel.label());
-        self.fetch_remote_async(false, cx);
+        if self.portable_ready {
+            self.begin_startup_network(cx);
+        } else {
+            self.start_portable_setup(cx);
+        }
         if let Some(error) = save_error {
             self.status_message = error;
         }
@@ -2588,6 +2861,7 @@ impl AppView {
                 SelectKind::AccentSource => &self.accent_select_bounds,
                 SelectKind::LogLevel => &self.log_select_bounds,
                 SelectKind::UpdateChannel => &self.update_channel_select_bounds,
+                SelectKind::QualityPriority => &self.dfn_priority_select_bounds,
             };
             slot.borrow().clone()?
         };
@@ -2596,9 +2870,14 @@ impl AppView {
             SelectKind::LogLevel => vec![("simple", "简洁"), ("detail", "详细")],
             SelectKind::UpdateChannel => {
                 vec![
-                    ("domestic", "国内域名（默认）"),
                     ("github-raw", "GitHub Raw（备用）"),
+                    ("github-mirror", "GitHub 国内镜像（默认）"),
                 ]
+            }
+            SelectKind::QualityPriority => {
+                let mut options = vec![("auto", "自动（最高清晰度）")];
+                options.extend(QUALITY_VALUES.iter().map(|(value, _)| (*value, *value)));
+                options
             }
         };
         let current = match kind {
@@ -2617,6 +2896,7 @@ impl AppView {
                 }
             }
             SelectKind::UpdateChannel => self.config.update_channel().id(),
+            SelectKind::QualityPriority => quality_priority_option(&self.config.dfn_priority),
         };
         let mut items: Vec<AnyElement> = Vec::new();
         for (value, label) in options {
@@ -2652,6 +2932,7 @@ impl AppView {
                             }
                             SelectKind::LogLevel => this.set_log_level(value, cx),
                             SelectKind::UpdateChannel => this.set_update_channel(value, cx),
+                            SelectKind::QualityPriority => this.set_quality_priority(value, cx),
                         }
                         cx.notify();
                     }))
@@ -2958,6 +3239,8 @@ impl AppView {
     fn render_startup_gate(&mut self, theme: Palette, cx: &mut Context<Self>) -> AnyElement {
         let titlebar = self.render_titlebar(theme);
         let failed = matches!(self.startup_state, StartupState::Failed(_));
+        let environment_failed = failed && !self.portable_ready;
+        let preparing = !failed && !self.portable_ready;
         let mut card = v_flex()
             .w(px(520.))
             .max_w_full()
@@ -2988,13 +3271,26 @@ impl AppView {
                             .size_7()
                             .text_color(theme.danger)
                             .into_any_element()
+                    } else if self.mirror_confirm_pending {
+                        Icon::new(IconName::CircleCheck)
+                            .size_7()
+                            .text_color(theme.green)
+                            .into_any_element()
                     } else {
                         spinning_loader(theme.accent, 28.)
                     }),
             )
             .child(txt(
-                if failed {
+                if environment_failed {
+                    "无法准备运行环境"
+                } else if failed {
                     "无法检测更新"
+                } else if preparing {
+                    "正在准备便携版组件"
+                } else if self.mirror_testing {
+                    "正在测速国内镜像"
+                } else if self.mirror_confirm_pending {
+                    "请确认国内镜像"
                 } else {
                     "正在检测更新"
                 },
@@ -3004,8 +3300,16 @@ impl AppView {
             ))
             .child(
                 txt(
-                    if failed {
+                    if environment_failed {
+                        "便携版组件初始化失败。请检查 TEMP 目录写入权限后重试。"
+                    } else if failed {
                         "程序无法启动。请检查网络连接后重新打开 BiliDownloader。"
+                    } else if preparing {
+                        "首次启动会解压内置运行组件，请稍候。"
+                    } else if self.mirror_testing {
+                        "正在测试当前网络下各个 GitHub 国内镜像的可用性与延迟，完成后会自动选择最快镜像。"
+                    } else if self.mirror_confirm_pending {
+                        "测速完成，已标记延迟最低的镜像；你可以改选其他镜像，确认后继续检测更新。"
                     } else {
                         "正在连接更新服务器，请稍候。"
                     },
@@ -3015,6 +3319,116 @@ impl AppView {
                 )
                 .text_center(),
             );
+
+        if !self.mirror_tests.is_empty() {
+            let mut rows: Vec<AnyElement> = Vec::new();
+            for result in &self.mirror_tests {
+                let selected = result.id == self.config.update_mirror;
+                let latency = result
+                    .latency_ms
+                    .map(|latency| format!("{latency} ms"))
+                    .unwrap_or_else(|| util::trim_text(&result.error, 28));
+                let color = if result.latency_ms.is_some() {
+                    theme.green
+                } else {
+                    theme.danger
+                };
+                let mut row = h_flex()
+                    .id(SharedString::from(format!("startup-mirror-{}", result.id)))
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .bg(if selected {
+                        theme.selected
+                    } else {
+                        theme.transparent
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().size(px(7.)).rounded_full().bg(if selected {
+                                theme.accent
+                            } else {
+                                color
+                            }))
+                            .child(txt(
+                                result.label.clone(),
+                                11.5,
+                                theme.ink,
+                                FontWeight::NORMAL,
+                            )),
+                    )
+                    .child(txt(latency, 10.5, color, FontWeight::MEDIUM));
+                if self.mirror_confirm_pending {
+                    let id = result.id.clone();
+                    row = row
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_startup_mirror(&id, cx);
+                        }));
+                } else if failed {
+                    let id = result.id.clone();
+                    row = row
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.config.update_mirror = id.clone();
+                            let _ = this.config.save(&this.home);
+                            this.restart_startup_check(UpdateChannel::GithubMirror, cx);
+                        }));
+                }
+                rows.push(row.into_any_element());
+            }
+            card = card.child(
+                v_flex()
+                    .w_full()
+                    .gap(px(2.))
+                    .child(txt(
+                        if failed {
+                            "国内镜像测速结果（点击镜像重试）"
+                        } else {
+                            "国内镜像测速结果"
+                        },
+                        11.,
+                        theme.muted,
+                        FontWeight::MEDIUM,
+                    ))
+                    .children(rows),
+            );
+        }
+
+        if self.mirror_confirm_pending {
+            let selected_label = self.config.selected_mirror().label;
+            card = card.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("startup-mirror-retest")
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .label("重新测速")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_mirror_test_async(true, true, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("startup-mirror-confirm")
+                            .primary()
+                            .icon(IconName::Check)
+                            .label(format!("使用 {selected_label} 并继续"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_startup_mirror(cx);
+                            })),
+                    ),
+            );
+        }
 
         if let StartupState::Failed(error) = &self.startup_state {
             card = card.child(
@@ -3029,36 +3443,35 @@ impl AppView {
             );
             let current = self.config.update_channel();
             let alternate = match current {
-                UpdateChannel::Domestic => UpdateChannel::GithubRaw,
-                UpdateChannel::GithubRaw => UpdateChannel::Domestic,
+                UpdateChannel::GithubRaw => UpdateChannel::GithubMirror,
+                UpdateChannel::GithubMirror => UpdateChannel::GithubRaw,
             };
+            let mut retry_row = h_flex().items_center().gap(px(8.)).child(
+                Button::new("startup-retry-same")
+                    .primary()
+                    .icon(IconName::RefreshCw)
+                    .label("重试")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.restart_startup_check(current, cx);
+                    })),
+            );
+            if self.portable_ready {
+                retry_row = retry_row.child(
+                    Button::new("startup-retry-alternate")
+                        .outline()
+                        .label(format!("改用{}重试", alternate.label()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.restart_startup_check(alternate, cx);
+                        })),
+                );
+            }
             card = card.child(
-                h_flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("startup-retry-same")
-                            .primary()
-                            .icon(IconName::RefreshCw)
-                            .label("重试")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.restart_startup_check(current, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("startup-retry-alternate")
-                            .outline()
-                            .label(format!("改用{}重试", alternate.label()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.restart_startup_check(alternate, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("startup-failed-exit")
-                            .ghost()
-                            .label("退出")
-                            .on_click(cx.listener(|_, _, _, cx| cx.quit())),
-                    ),
+                retry_row.child(
+                    Button::new("startup-failed-exit")
+                        .ghost()
+                        .label("退出")
+                        .on_click(cx.listener(|_, _, _, cx| cx.quit())),
+                ),
             );
         }
 
@@ -3294,16 +3707,15 @@ impl AppView {
         );
 
         let ffmpeg_ok = self.config.ffmpeg_path(&self.home).is_file();
-        let aria2c_path = if self.config.aria2c_path.trim().is_empty() {
-            self.home.join("aria2c.exe")
-        } else {
-            PathBuf::from(self.config.aria2c_path.trim())
-        };
+        let aria2c_path = self.config.aria2c_path(&self.home);
         let core_files = [
             ("BBDown.exe", bbdown::available(&self.home)),
             ("ffmpeg.exe", ffmpeg_ok),
             ("aria2c.exe", aria2c_path.is_file()),
-            ("curl.exe", self.home.join("curl.exe").is_file()),
+            (
+                "curl.exe",
+                crate::portable::tool_path(&self.home, "curl.exe").is_file(),
+            ),
         ];
         let mut core_rows: Vec<AnyElement> = Vec::new();
         for (name, ok) in core_files {
@@ -3623,7 +4035,13 @@ impl AppView {
                     .gap(px(6.))
                     .child(txt("清晰度", 12., theme.muted, FontWeight::MEDIUM))
                     .child(txt(
-                        "高画质是否可用由账号权限与片源决定",
+                        if self.account_checking {
+                            "正在检测登录状态，高画质需要有效登录"
+                        } else if self.account.logged_in {
+                            "高画质是否可用由账号权限与片源决定"
+                        } else {
+                            "未登录：最高仅 720P（TV 接口），扫码登录后可选 1080P 及以上"
+                        },
                         11.,
                         theme.faint,
                         FontWeight::NORMAL,
@@ -3714,40 +4132,36 @@ impl AppView {
             .border_1()
             .border_color(theme.stroke)
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(9.))
-                            .child(
-                                div()
-                                    .w(px(32.))
-                                    .h(px(32.))
-                                    .rounded(px(9.))
-                                    .bg(theme.accent.opacity(0.14))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(Icon::new(IconName::Download).text_color(theme.accent)),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap(px(1.))
-                                    .child(txt("新建下载", 15., theme.ink, FontWeight::SEMIBOLD))
-                                    .child(txt(
-                                        "支持 BV / av / ep / ss 号、网页链接与 b23.tv 短链",
-                                        11.,
-                                        theme.faint,
-                                        FontWeight::NORMAL,
-                                    )),
-                            ),
-                    )
-                    .child(pill("可批量粘贴", theme.accent)),
+                h_flex().items_center().justify_between().child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(
+                            div()
+                                .w(px(32.))
+                                .h(px(32.))
+                                .rounded(px(9.))
+                                .bg(theme.accent.opacity(0.14))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(IconName::Download).text_color(theme.accent)),
+                        )
+                        .child(
+                            v_flex()
+                                .gap(px(1.))
+                                .child(txt("新建下载", 15., theme.ink, FontWeight::SEMIBOLD))
+                                .child(txt(
+                                    "支持 BV / av / ep / ss 号、网页链接与 b23.tv 短链",
+                                    11.,
+                                    theme.faint,
+                                    FontWeight::NORMAL,
+                                )),
+                        ),
+                ),
             )
             .child(url_header)
-            .child(Textarea::new(&self.url_input).w_full().disabled(busy))
+            .child(Input::new(&self.url_input).w_full().disabled(busy))
             .child(page_section)
             .child(quality_section)
             .child(options)
@@ -3831,12 +4245,26 @@ impl AppView {
                             .child(pill(&format!("{} 条", self.history.len()), theme.accent)),
                     )
                     .child(
-                        Button::new("history-open-dir")
-                            .ghost()
-                            .small()
-                            .icon(IconName::FolderOpen)
-                            .label("打开目录")
-                            .on_click(cx.listener(|this, _, _, cx| this.open_output(cx))),
+                        h_flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                Button::new("history-clear")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Trash)
+                                    .label("清除")
+                                    .disabled(self.history.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| this.clear_history(cx))),
+                            )
+                            .child(
+                                Button::new("history-open-dir")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::FolderOpen)
+                                    .label("打开目录")
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_output(cx))),
+                            ),
                     ),
             )
             .child(body)
@@ -3891,15 +4319,19 @@ impl AppView {
                 item.progress.max(self.active_progress)
             };
             let mut log_rows: Vec<AnyElement> = Vec::new();
-            for line in self.active_logs.iter().rev().take(16) {
+            for line in self.active_logs.iter().rev().take(10) {
                 log_rows.push(
                     txt(
-                        util::trim_text(line, 120),
+                        util::trim_text(line, 80),
                         10.5,
                         theme.muted,
                         FontWeight::NORMAL,
                     )
                     .font_family("Cascadia Mono")
+                    .w_full()
+                    .line_height(px(16.))
+                    .truncate()
+                    .flex_shrink_0()
                     .into_any_element(),
                 );
             }
@@ -4017,7 +4449,8 @@ impl AppView {
                             v_flex()
                                 .id("active-log-panel")
                                 .flex_1()
-                                .min_h(px(140.))
+                                .min_h(px(120.))
+                                .max_h(px(220.))
                                 .overflow_y_scroll()
                                 .gap(px(4.))
                                 .p(px(11.))
@@ -5030,7 +5463,7 @@ impl AppView {
     fn render_settings_page(&mut self, theme: Palette, cx: &mut Context<Self>) -> AnyElement {
         let header = page_header(
             "设置",
-            "兼容现有 gui_config.json；修改后点击「保存设置」写入磁盘。",
+            "设置写入注册表 HKCU\\Software\\AnMokkk_Studio\\BiliDownloader；修改后点击「保存设置」。",
             theme,
             Button::new("settings-save")
                 .primary()
@@ -5104,7 +5537,7 @@ impl AppView {
                     Self::path_input_row(
                         "work-pick",
                         "下载目录",
-                        "传给 BBDown 的 --work-dir；留空时使用程序目录下的 Downloads。",
+                        "传给 BBDown 的 --work-dir；留空时便携版使用系统视频目录的 BiliDownloaders，普通版使用程序目录的 Downloads。",
                         &self.work_input,
                         SettingField::WorkDir,
                         theme,
@@ -5122,7 +5555,7 @@ impl AppView {
                     Self::path_input_row(
                         "ffmpeg-pick",
                         "ffmpeg.exe",
-                        "用于 MP3 转码与混流；留空时查找程序目录下的 ffmpeg.exe。",
+                        "用于 MP3 转码与混流；留空时自动使用内置工具或程序目录的 ffmpeg.exe。",
                         &self.ffmpeg_input,
                         SettingField::Ffmpeg,
                         theme,
@@ -5131,7 +5564,7 @@ impl AppView {
                     Self::path_input_row(
                         "aria2c-pick",
                         "aria2c.exe",
-                        "可选。留空时由 BBDown 在程序目录或 PATH 中查找。",
+                        "可选。留空时自动使用内置工具或程序目录的 aria2c.exe。",
                         &self.aria2c_input,
                         SettingField::Aria2c,
                         theme,
@@ -5149,7 +5582,7 @@ impl AppView {
                     .child(
                         info_card(
                             "路径解析顺序",
-                            "留空的路径会回退到程序目录下的 Downloads、ffmpeg.exe 与 aria2c.exe。",
+                            "便携版留空时默认使用系统视频目录的 BiliDownloaders 和临时解压的内置工具；普通版回退到程序目录。",
                             theme,
                         )
                     )
@@ -5160,7 +5593,7 @@ impl AppView {
                     Self::switch_row(
                         "cfg-use-aria2c",
                         "使用 aria2c 多线程下载",
-                        "启用后向 BBDown 传入 --use-aria2c 与下方的 aria2c 参数。",
+                        "默认关闭，使用 BBDown 内置下载器更稳定；启用后向 BBDown 传入 --use-aria2c 与下方的 aria2c 参数。",
                         self.config.use_aria2c,
                         false,
                         theme,
@@ -5191,11 +5624,19 @@ impl AppView {
                         &self.encoding_input,
                         theme,
                     ),
-                    Self::input_row(
-                        "默认清晰度优先级",
-                        "传给 -q；下载页选择「跟随全局」时使用。留空表示自动。",
-                        &self.dfn_input,
+                    option_row(
+                        "默认清晰度",
+                        "选择「自动」时按 8K 到 360P 的顺序选择当前账号可用的最高清晰度；下载页选择「跟随全局」时使用。",
                         theme,
+                        winui_select_trigger(
+                            "dfn-priority-trigger",
+                            &quality_priority_label(&self.config.dfn_priority),
+                            self.open_select == Some(SelectKind::QualityPriority),
+                            self.dfn_priority_select_bounds.clone(),
+                            theme,
+                            cx,
+                            SelectKind::QualityPriority,
+                        ),
                     ),
                     Self::switch_row(
                         "cfg-video-ascending",
@@ -5642,7 +6083,7 @@ impl AppView {
                     .gap(px(12.))
                     .child(section_card(
                         "主题和颜色",
-                        "WinUI 风格的主题卡片与强调色设置；选择后立即应用并保存到 gui_config.json。",
+                        "WinUI 风格的主题卡片与强调色设置；选择后立即应用并保存到注册表。",
                         theme,
                         appearance_rows,
                     ))
@@ -5857,18 +6298,10 @@ impl AppView {
 
         let bbdown_ok = bbdown::available(&self.home);
         let ffmpeg_ok = self.config.ffmpeg_path(&self.home).is_file();
-        let aria2c_path = if self.config.aria2c_path.trim().is_empty() {
-            self.home.join("aria2c.exe")
-        } else {
-            PathBuf::from(self.config.aria2c_path.trim())
-        };
+        let aria2c_path = self.config.aria2c_path(&self.home);
         let runtime_rows = vec![
             info_row("数据目录", &self.home.to_string_lossy(), theme),
-            info_row(
-                "配置文件",
-                &Config::path(&self.home).to_string_lossy(),
-                theme,
-            ),
+            info_row("配置注册表", Config::registry_location(), theme),
             info_row("应用版本", &format!("{APP_VERSION}"), theme),
             info_row(
                 "BBDown",
@@ -6088,6 +6521,114 @@ impl AppView {
                 .child(channel_trigger)
                 .into_any_element(),
         );
+        update_rows.push(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(txt("国内镜像测速", 12., theme.muted, FontWeight::NORMAL))
+                .child(
+                    Button::new("update-mirror-test")
+                        .ghost()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label(if self.mirror_testing {
+                            "测速中…"
+                        } else {
+                            "重新测速"
+                        })
+                        .disabled(self.mirror_testing)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let fetch_after =
+                                this.config.update_channel() == UpdateChannel::GithubMirror;
+                            this.start_mirror_test_async(fetch_after, false, cx);
+                        })),
+                )
+                .into_any_element(),
+        );
+        if self.mirror_tests.is_empty() {
+            update_rows.push(
+                txt(
+                    if self.mirror_testing {
+                        "正在并行测试各镜像的可用性与延迟…"
+                    } else {
+                        "尚未测速。首次启动会自动测速，也可以点击「重新测速」检测当前网络下各镜像的延迟。"
+                    },
+                    11.,
+                    theme.faint,
+                    FontWeight::NORMAL,
+                )
+                .into_any_element(),
+            );
+        } else {
+            for result in &self.mirror_tests {
+                let selected = result.id == self.config.update_mirror;
+                let latency = result
+                    .latency_ms
+                    .map(|latency| format!("{latency} ms"))
+                    .unwrap_or_else(|| "失败".into());
+                let color = if result.latency_ms.is_some() {
+                    theme.green
+                } else {
+                    theme.danger
+                };
+                let id = result.id.clone();
+                update_rows.push(
+                    h_flex()
+                        .id(SharedString::from(format!("mirror-option-{}", result.id)))
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .bg(if selected {
+                            theme.selected
+                        } else {
+                            theme.transparent
+                        })
+                        .hover(move |style| {
+                            style.bg(if selected {
+                                theme.selected
+                            } else {
+                                theme.hover
+                            })
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_update_mirror(&id, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(div().size(px(7.)).rounded_full().bg(if selected {
+                                    theme.accent
+                                } else {
+                                    color
+                                }))
+                                .child(txt(
+                                    result.label.clone(),
+                                    12.,
+                                    theme.ink,
+                                    FontWeight::NORMAL,
+                                )),
+                        )
+                        .child(txt(
+                            if selected {
+                                format!("{latency} · 当前")
+                            } else {
+                                latency
+                            },
+                            11.,
+                            color,
+                            FontWeight::MEDIUM,
+                        ))
+                        .into_any_element(),
+                );
+            }
+        }
         let update_card = section_card("更新通道", "", theme, update_rows);
         let license_rows = vec![
             info_row("BiliDownloader", "桌面程序", theme),
@@ -6660,6 +7201,31 @@ where
         .into_any_element()
 }
 
+/// 清晰度下拉的当前选项键；旧配置里保存的默认优先级列表也视为「自动」。
+fn quality_priority_option(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_DFN_PRIORITY {
+        "auto"
+    } else {
+        trimmed
+    }
+}
+
+/// 单个下载页只接受一个目标；下载队列页继续使用批量解析。
+fn single_target(raw: &str) -> String {
+    normalize_targets(raw)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+fn quality_priority_label(value: &str) -> String {
+    match quality_priority_option(value) {
+        "auto" => "自动（最高清晰度）".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn winui_select_trigger(
     id: &str,
     label: &str,
@@ -6938,6 +7504,46 @@ impl Render for AppView {
         if let Some(dialog) = self.render_update_dialog(theme, cx) {
             root = root.child(dialog);
         }
+        if let Some(message) = self.toast_message.clone() {
+            let color = if self.toast_error {
+                theme.danger
+            } else {
+                theme.green
+            };
+            let toast = h_flex()
+                .absolute()
+                .right(px(22.))
+                .bottom(px(50.))
+                .max_w(px(520.))
+                .items_center()
+                .gap(px(9.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(10.))
+                .bg(theme.card)
+                .border_1()
+                .border_color(color)
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x00000066).into(),
+                    offset: point(px(0.), px(6.)),
+                    blur_radius: px(20.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+                .occlude()
+                .child(
+                    Icon::new(if self.toast_error {
+                        IconName::CircleAlert
+                    } else {
+                        IconName::CircleCheck
+                    })
+                    .size_4()
+                    .text_color(color),
+                )
+                .child(txt(message, 12., theme.ink, FontWeight::MEDIUM))
+                .into_any_element();
+            root = root.child(toast);
+        }
         root.into_any_element()
     }
 }
@@ -6946,10 +7552,32 @@ impl Render for AppView {
 mod tests {
     use super::{
         ACCENT_PRESETS, DownloadTab, NAV_PAGES, Page, UpdateDialogKind, UpdateStatus, accent_color,
-        accent_hex, accent_on_color, closest_accent_preset, queue_update_dialog,
-        should_load_update_links, update_status, winui_ease,
+        accent_hex, accent_on_color, closest_accent_preset, quality_priority_label,
+        quality_priority_option, queue_update_dialog, should_load_update_links, single_target,
+        update_status, winui_ease,
     };
-    use crate::model::{Config, RemoteInfo};
+    use crate::model::{Config, DEFAULT_DFN_PRIORITY, RemoteInfo};
+
+    #[test]
+    fn quality_priority_dropdown_maps_auto_and_explicit_values() {
+        assert_eq!(quality_priority_option(""), "auto");
+        assert_eq!(quality_priority_option(DEFAULT_DFN_PRIORITY), "auto");
+        assert_eq!(quality_priority_option("1080P 高码率"), "1080P 高码率");
+        assert_eq!(quality_priority_label(""), "自动（最高清晰度）");
+        assert_eq!(
+            quality_priority_label(DEFAULT_DFN_PRIORITY),
+            "自动（最高清晰度）"
+        );
+        assert_eq!(quality_priority_label("720P 高清"), "720P 高清");
+        assert_eq!(quality_priority_label("自定义优先级"), "自定义优先级");
+    }
+
+    #[test]
+    fn single_download_keeps_only_the_first_target() {
+        assert_eq!(single_target(" BV1aa "), "BV1aa");
+        assert_eq!(single_target("BV1aa，BV1bb BV1cc"), "BV1aa");
+        assert_eq!(single_target("  "), "");
+    }
 
     #[test]
     fn preset_accent_resolves_per_theme_mode() {
