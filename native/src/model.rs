@@ -203,6 +203,8 @@ pub struct Config {
     pub accent_follow_system: bool,
     pub window_mode: String,
     pub sidebar_collapsed: bool,
+    /// 动效帧率上限；空字符串表示自动跟随窗口所在显示器的刷新率。
+    pub fps_limit: String,
     // 日志 / 开发
     pub log_level: String,
     pub dev_mode: bool,
@@ -259,6 +261,7 @@ impl Default for Config {
             accent_follow_system: false,
             window_mode: "native".into(),
             sidebar_collapsed: false,
+            fps_limit: String::new(),
             log_level: "simple".into(),
             dev_mode: false,
             check_video_url: String::new(),

@@ -6,10 +6,11 @@
 
 ## 功能
 
-- **原生桌面窗口**：GPUI Kit 1.2 / GPUI，D3D11 渲染，自定义标题栏与固定左侧导航栏；顶层菜单按旧版 Web UI 恢复为「首页 / 下载 / 登录 / 设置 / 关于」，指标卡不使用柱状“心率图”。
+- **原生桌面窗口**：GPUI Kit 1.2 / GPUI，D3D11 渲染，自定义标题栏与可折叠的左侧导航栏；顶层菜单按旧版 Web UI 恢复为「首页 / 下载 / 登录 / 设置 / 关于」，指标卡不使用柱状“心率图”。
+- **侧栏折叠**：左侧导航可一键折叠为 64px 单图标栏，展开态保留「工作区」、队列计数与底部状态卡片；折叠态只显示居中图标、紧凑状态点与主题图标按钮，悬停导航图标时在其右侧显示名称提示。宽度切换以 Argus 的 167ms `ease_move` 动画过渡，折叠状态写入配置并跨启动保持。
 - **单文件便携版**：`portable` 特性会把 BBDown、ffmpeg 及 DLL、aria2c、curl 追加到 exe 末尾的 overlay，不进入 Windows 启动时加载的镜像段；首次启动先显示准备界面并后台解压到 `%TEMP%\AnMokkk_Studio\BiliDownloader\portable\<版本>`，之后启动直接复用，只需映射小型主程序。所有设置保存到注册表 `HKCU\Software\AnMokkk_Studio\BiliDownloader`，默认下载到系统视频目录的 `BiliDownloaders`。
-- **WinUI 风格动效**：复用 Argus 的 Fluent 曲线与时长：控件过渡 167ms、导航/分段指示器 250ms `cubic-bezier(0.33, 0, 0.1, 1)`、页面/二级内容 250ms `cubic-bezier(0.33, 1, 0.68, 1)` 上滑进入，文字颜色 250ms 交叉淡变，下拉菜单 167ms 展开，Toast 与更新弹窗淡入上滑；同时遵循系统「减少动画」设置。
-- **内部动效帧时钟**：所有界面动效统一通过 `Animation::with_max_fps(180)` 调度，并关闭失焦时的 30fps 降频；由 VSync 按显示器刷新率呈现。该帧时钟只用于内部调度，不在标题栏、侧栏、状态栏或关于页显示。
+- **WinUI 风格动效**：复用 Argus 的 Fluent 曲线与时长：控件过渡 167ms、导航/分段指示器 250ms `cubic-bezier(0.33, 0, 0.1, 1)`、页面/二级内容 250ms `cubic-bezier(0.33, 1, 0.68, 1)` 上滑进入，文字颜色 250ms 交叉淡变，下拉菜单 167ms 展开，Toast 与更新弹窗淡入上滑；侧栏图标悬停时播放 Argus 式一次性动作（旋转、摆动、轻推、缩放）；同时遵循系统「减少动画」设置。
+- **动效帧率**：不再固定为 180 fps。界面读取 `Window::refresh_interval`，自动采用窗口所在显示器的刷新率（限制在 24–360 fps），并通过 `Window::observe_window_display` 在更换显示器或刷新率变化后立即更新；设置页可在「界面与动效」中查看当前刷新率，或选择自动 / 30 / 60 / 75 / 90 / 100 / 120 / 144 / 165 / 180 / 240 / 360 fps 的固定上限，选择后立即生效并保存。所有过渡与图标动画都使用这一个动态上限，同时保留 `inactive_frame_interval = None`，窗口失焦不额外降频。
 - **WinUI 风格主题设置**：浅色 / 深色 / 跟随系统主题预览卡片、12 个预设强调色（每种都有独立的明暗变体）、旧版 `#RRGGBB` 自定义强调色，以及读取 `HKCU\Software\Microsoft\Windows\DWM\AccentColor` 的「跟随 Windows」模式。
 - **强调色全局生效**：导航选中条、按钮、开关、输入光标 / 选区 / 焦点环、进度条与指标卡都会跟随主题色；主按钮前景色按相对亮度自动选择深色或白色文字。
 - **WinUI 风格 ComboBox**：强调色来源、登录日志密度、默认清晰度与更新通道使用自绘 GPUI 下拉控件：4px 圆角触发器、6px 圆角浮层、选中项左侧强调条与点击外部关闭。清晰度下拉提供「自动（最高清晰度）」以及 8K 到 360P 的各档位；自动保存为空值，下载时按从高到低的优先级选择当前账号可用的最高清晰度。
@@ -23,7 +24,7 @@
 - **扫码登录**：直接调用 B 站 passport 接口获取二维码，用 Rust 生成矢量二维码矩阵，轮询扫码状态并写入 `BBDown.data`。
 - **登录检测**：只调用 `x/web-interface/nav`，输出关键字段和判断结果；详细 JSON 可在登录页展开。
 - **昵称与会员**：显示昵称、UID、等级、凭证来源和会员标签；会员状态仅来自 nav 的 VIP 字段，**不根据清晰度推断**。
-- **设置**：读写 `HKCU\Software\AnMokkk_Studio\BiliDownloader`，首次启动可从旧 `gui_config.json` 迁移；路径选择、下载引擎、清晰度下拉（自动 / 指定档位）、编码、接口、Cookie / Token、主题卡片、强调色、日志密度均可配置。
+- **设置**：读写 `HKCU\Software\AnMokkk_Studio\BiliDownloader`，首次启动可从旧 `gui_config.json` 迁移；路径选择、下载引擎、清晰度下拉（自动 / 指定档位）、编码、接口、Cookie / Token、主题卡片、强调色、动效帧率上限、日志密度均可配置。
 - **最近记录**：单个下载页保留最近下载记录，支持一键清除并同步写入数据目录的历史文件。
 - **深色 / 浅色 / 跟随系统**：侧栏底部按钮可一键切换并保存。
 - **关于与更新**：支持项目、GitHub 仓库、公告 / 日志，以及与旧版一致的版本判断、可选更新弹窗和强制更新阻断逻辑。关于页更新通道为下拉菜单（GitHub Raw（备用）、GitHub 国内镜像（默认）），默认使用国内镜像；国内镜像内置 gh-proxy.com、ghproxy.net、gh.ddlc.top、ghfile.geekertao.top、jsDelivr、ghfast.top 等备选，首次启动会并行测速并停留在结果界面，高亮最快镜像，用户确认或改选后才保存并继续；关于页展示每次测速结果并允许手动切换。JSON 下载渠道只在更新弹窗出现时展示。
@@ -106,15 +107,27 @@ GitHub Raw 通过系统代理正常获取公告（2.4.3）：
 
 ### 动效
 
-- 左侧导航模仿 WinUI NavigationView：选中胶囊（背景与左侧强调条）作为同一层在上一项与当前项之间滑动，曲线、时长与 Argus 导航指示器一致（250ms，`cubic-bezier(0.33, 0, 0.1, 1)`），不再让背景瞬移；导航项圆角与 Fluent 控件统一为 4px。
-- 下载页「单个下载 / 下载队列」和设置页分类共用同一个 `secondary_nav_item` / `secondary_selection` 组件：选中胶囊 250ms 滑动，文字颜色 250ms 交叉淡变，二级内容 250ms 上滑进入。旧版「下载与队列拆成两个顶层菜单」的结构已移除。
+- 左侧导航模仿 WinUI NavigationView：选中胶囊与左侧 3×16px 强调条作为同一层在上一项与当前项之间滑动，曲线、时长与 Argus 导航指示器一致（250ms，`cubic-bezier(0.33, 0, 0.1, 1)`），不再让背景瞬移；胶囊使用 Argus 的 `control_checked` 填充、1px 描边与浅色阴影，导航项圆角与 Fluent 控件统一为 4px。
+- 下载页「单个下载 / 下载队列」和设置页分类共用同一个 `secondary_nav_item` / `secondary_selection` 组件：外层是与 Argus 分段控件一致的 `layer` 轨道（1px 描边、6px 圆角、2px 内边距），选中胶囊使用 `control_checked` 填充、5px 外环 + 4px 内面与浅色阴影，250ms 滑动；文字颜色 250ms 交叉淡变，二级内容 250ms 上滑进入。旧版「下载与队列拆成两个顶层菜单」的结构已移除。
 - 导航文字与图标在 250ms 内交叉淡变：进入项从次级文字 / 弱化图标过渡到主文字 / 强调色，离开项反向过渡；所有标签使用固定字重，避免选中时文字宽度跳动。
-- 页面切换复用 Argus 的页面进入动画：内容 250ms 按 `cubic-bezier(0.33, 1, 0.68, 1)` 从下方 24px 上滑进入，不再依赖透明度；指标卡数字变化时短暂淡入并上移，下载进度条从上一进度平滑过渡到新进度。
+- 页面切换复用 Argus 的页面进入动画：内容 250ms 按 `cubic-bezier(0.33, 1, 0.68, 1)` 从下方 24px 上滑进入，不再依赖透明度；快速连续切换时第一帧只以起始位移绘制，等新页面真正呈现后的下一帧才启动进入动画（`EntranceClock`），随后由 GPUI 缓存的动画元素播放，不再每帧重建页面，也不会绕过帧率上限。指标卡数字变化时短暂淡入并上移，下载进度条从上一进度平滑过渡到新进度。
 - 下拉菜单展开动画为 167ms `ease_out` 高度展开；Toast 200ms 淡入上滑；更新弹窗 250ms 淡入上滑。切换控件、选项、主题卡片与导航项均有 WinUI 风格的按压反馈。
 - 动效通过系统 `reduce_motion` 开关统一降级：开启「减少动画」后所有过渡立即完成，不执行位移或展开动画。
-- 动效内部通过 `MOTION_TARGET_FPS` 与 `with_max_fps(180)` 控制调度上限；同时 `inactive_frame_interval = None`，窗口失焦不自动降低刷新。这些数值不显示在界面上。
+- 动效帧率由 `WINUI_MAX_FPS` 与 `winui_animation(...).with_max_fps(...)` 控制：自动模式取窗口所在显示器的刷新率（四舍五入并限制在 24–360 fps），固定模式取设置里的上限。显示属性变化时通过 `Window::observe_window_display` 刷新并触发重绘；同时 `inactive_frame_interval = None`，窗口失焦不自动降低刷新。帧率数值只在设置页的「界面与动效」中显示。
 - GPUI 在 Windows 上通过 DWM/VSync 呈现，实际帧率不会超过显示器刷新率；界面已移除 180fps 文案与 `Native`、`Rust · GPUI Kit` 标题栏标识。
 - 可用 `--frame-benchmark 5` 让窗口连续重绘 5 秒，结果只写入数据目录的 `frame_benchmark.json`，用于高刷新率显示器自查。
+
+折叠侧栏与动效帧率设置：
+
+![折叠侧栏与动效帧率设置](../docs/screenshots/native/settings-collapsed-fps.png)
+
+帧率上限下拉（自动跟随当前显示器或固定常用档位）：
+
+![动效帧率上限下拉](../docs/screenshots/native/fps-dropdown.png)
+
+折叠状态下的图标悬停提示（Argus 式图标动作同时播放）：
+
+![折叠侧栏图标悬停提示](../docs/screenshots/native/sidebar-collapsed-tooltip.png)
 
 ## 运行
 
@@ -174,7 +187,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-binaries.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File native\build.ps1
 ```
 
-脚本会依次运行 36 个单元测试、便携版 Release 构建，再把根目录的 BBDown / ffmpeg / aria2c / curl 及 DLL 追加到 exe 末尾并写入资源尾标，输出 `native\dist\BiliDownloader-portable.exe`。请始终通过 `build.ps1` 生成便携版；直接 `cargo build --features portable` 只得到不含 overlay 的主程序，运行时会提示资源缺失。
+脚本会依次运行 38 个单元测试、便携版 Release 构建，再把根目录的 BBDown / ffmpeg / aria2c / curl 及 DLL 追加到 exe 末尾并写入资源尾标，输出 `native\dist\BiliDownloader-portable.exe`。请始终通过 `build.ps1` 生成便携版；直接 `cargo build --features portable` 只得到不含 overlay 的主程序，运行时会提示资源缺失。
 
 只跑测试：
 
@@ -272,6 +285,9 @@ native/
 - 外观实测：WinUI 风格主题卡片、12 色色板、强调色来源下拉框和 WinUI 弹层均已实机渲染；手动绿色 `#00CC6A` 与「跟随 Windows」系统强调色都能正确应用到按钮、导航与开关。
 - 动效实测：`--motion-tour` 与 `--subnav-tour` 自动轮播并以约 120ms 间隔连续截帧；主导航、下载二级菜单与设置二级菜单的选中胶囊均连续移动，没有选中背景瞬移，文字颜色平滑交叉。
 - Argus 动效对齐实测：复用其 Fluent 曲线与 167ms / 250ms 时长后，帧率自检 178.5 fps，设置页二级菜单轮播 179.64 fps；关于页下拉只显示 GitHub Raw 与 GitHub 国内镜像，控件圆角与导航按压反馈符合新的 WinUI 风格。
+- 侧栏折叠实测：点击折叠按钮后侧栏收窄为 64px 图标栏，只保留居中图标、折叠按钮、紧凑状态点与主题图标按钮；设置项仍保持选中，折叠状态写入注册表 `sidebar_collapsed = true` 并在重启后保持。折叠态悬停导航图标时右侧显示名称提示（如「下载」），图标同时播放旋转 / 轻推 / 缩放动作。
+- 帧率自动识别与调整实测：默认自动模式在 180Hz 显示器上识别为 `180 Hz`，`--frame-benchmark 5` 写出 `"target_fps": 180, "fps_mode": "auto"`，实测 179.92 fps；在设置页把上限改为 60 fps 后立即显示「60 fps（固定）」和「当前有效动效帧率：60 fps」，`fps_limit = "60"` 写入注册表，同一自检写出 `"target_fps": 60, "fps_mode": "fixed"`。注意 `--frame-benchmark` 会主动连续重绘，因此其 `fps` 字段表示渲染吞吐；动画帧率上限通过所有动画元素的 `with_max_fps` 调度生效，`target_fps` 字段用于核对配置。
+- 最终构建切换实测：`--motion-tour --frame-benchmark 6` 179.81 fps、`--subnav-tour --frame-benchmark 6` 179.82 fps，连续切换顶层页面与设置二级分类均正常退出、无报错；页面与二级内容进入动画在首帧重新计时后由 GPUI 缓存动画元素播放。
 - 清晰度下拉实测：设置页下拉默认选中「自动（最高清晰度）」，并列出 8K 超高清到 360P 流畅的完整档位；选择 4K / 8K 后注册表 `dfn_priority` 写入对应值，点击「保存设置」后仍保持该值；重新选择「自动」后 `dfn_priority` 写回空字符串，下载时回退到从高到低的清晰度优先级列表。
 - 最近记录实测：单个下载页预置 3 条记录时显示「清除」按钮；点击后列表变为「暂无下载记录」、计数归零、按钮禁用，`download_history.json` 写回 `[]`。
 - 单个下载输入实测：批量粘贴徽标与「每行一个」提示已移除，输入框为单行；单元测试验证多目标文本只保留第一个，下载队列页的批量粘贴保持不变。

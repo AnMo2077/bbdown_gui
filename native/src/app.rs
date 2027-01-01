@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,14 +43,21 @@ const QUALITY_VALUES: &[(&str, &str)] = &[
     ("360P 流畅", "360P"),
 ];
 
-/// 动效目标帧时钟。GPUI 仍通过 VSync 提交画面，实际呈现不会超过显示器刷新率。
-const MOTION_TARGET_FPS: f32 = 180.0;
+/// 动效帧率上限。自动模式跟随窗口所在显示器的刷新率，设置页可固定为常用档位。
+const MOTION_FPS_MIN: u32 = 24;
+const MOTION_FPS_MAX: u32 = 360;
+const MOTION_FPS_PRESETS: &[u32] = &[30, 60, 75, 90, 100, 120, 144, 165, 180, 240, 360];
+static WINUI_MAX_FPS: AtomicU32 = AtomicU32::new(60);
 const SIDEBAR_WIDTH: f32 = 200.0;
+const SIDEBAR_COLLAPSED_WIDTH: f32 = 64.0;
 const NAV_ITEM_HEIGHT: f32 = 42.0;
 const NAV_GAP: f32 = 4.0;
 const SECONDARY_NAV_WIDTH: f32 = 168.0;
 const SECONDARY_ITEM_HEIGHT: f32 = 36.0;
-const SECONDARY_NAV_GAP: f32 = 3.0;
+const SECONDARY_NAV_GAP: f32 = 2.0;
+const SECONDARY_TRACK_PADDING: f32 = 2.0;
+const PAGE_ENTER_MS: u64 = 250;
+const PAGE_ENTER_OFFSET: f32 = 24.0;
 const NAV_PAGES: [Page; 5] = [
     Page::Home,
     Page::Download,
@@ -153,6 +160,7 @@ enum SelectKind {
     LogLevel,
     UpdateChannel,
     QualityPriority,
+    FrameRate,
 }
 
 fn rgb8(r: u8, g: u8, b: u8) -> Rgba {
@@ -324,15 +332,11 @@ fn winui_animation(duration_ms: u64, easing: fn(f32) -> f32) -> Animation {
     };
     Animation::new(Duration::from_millis(duration))
         .with_easing(easing)
-        .with_max_fps(MOTION_TARGET_FPS)
+        .with_max_fps(WINUI_MAX_FPS.load(Ordering::Relaxed) as f32)
 }
 
 fn winui_color_motion() -> Animation {
     winui_animation(250, winui_ease_out)
-}
-
-fn winui_page_motion() -> Animation {
-    winui_animation(250, winui_ease_enter)
 }
 
 fn winui_move_motion() -> Animation {
@@ -345,6 +349,218 @@ fn winui_popup_motion() -> Animation {
 
 fn winui_ease_out(time: f32) -> f32 {
     winui_ease(time)
+}
+
+/// 把设置里的帧率上限与当前显示器刷新率合并为实际使用的上限。
+///
+/// 空字符串或非法值表示自动：跟随窗口所在显示器的刷新率，并限制在
+/// 24–360 fps 之间；显式数值同样限制在这个范围内，`0` 视为自动。
+fn effective_motion_fps(display_hz: f32, configured: &str) -> u32 {
+    if let Some(value) = configured_motion_fps(configured) {
+        return value;
+    }
+    let display = if display_hz.is_finite() {
+        display_hz
+            .round()
+            .clamp(MOTION_FPS_MIN as f32, MOTION_FPS_MAX as f32) as u32
+    } else {
+        60
+    };
+    display
+}
+
+/// 用户显式设置的帧率上限；空字符串、非法值或 `0` 表示自动。
+fn configured_motion_fps(configured: &str) -> Option<u32> {
+    match configured.trim().parse::<u32>() {
+        Ok(value) if value > 0 => Some(value.clamp(MOTION_FPS_MIN, MOTION_FPS_MAX)),
+        _ => None,
+    }
+}
+
+/// Argus 的页面进入计时方式：切换页面时立即把内容放到起始位移，等切换后的
+/// 第一帧真正呈现后再开始计时，避免快速连点时动画在重建页面的那一帧里被消耗掉。
+#[derive(Clone, Copy)]
+struct EntranceClock {
+    pending: bool,
+    scheduled: bool,
+    /// 每次真正开始进入动画时递增，作为 GPUI 动画元素的新 key。
+    epoch: u64,
+}
+
+impl EntranceClock {
+    fn new() -> Self {
+        Self {
+            pending: false,
+            scheduled: false,
+            epoch: 0,
+        }
+    }
+
+    fn restart(&mut self) {
+        self.pending = true;
+        self.scheduled = false;
+    }
+
+    fn settle(&mut self) {
+        if self.pending {
+            self.pending = false;
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        self.scheduled = false;
+    }
+
+    /// 首帧绘制完成后启动进入动画；之后的帧由 GPUI 的动画元素按帧率上限调度，
+    /// 不再重建页面，也不会绕过用户设置的帧率上限。
+    fn begin(&mut self) {
+        if self.pending {
+            self.pending = false;
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+    }
+}
+
+/// 页面 / 二级内容的进入动画：待启动时先以起始位移绘制一帧；首帧呈现后，
+/// 用新的动画 key 交给 GPUI 缓存的动画元素播放剩余 250ms。
+fn entrance_animated(base: Div, prefix: &str, clock: &EntranceClock) -> AnyElement {
+    let base = base.relative();
+    if clock.pending {
+        if WINUI_REDUCE_MOTION.load(Ordering::Relaxed) {
+            return base.into_any_element();
+        }
+        return base.top(px(PAGE_ENTER_OFFSET)).into_any_element();
+    }
+    base.with_animation(
+        SharedString::from(format!("{prefix}-{}", clock.epoch)),
+        winui_animation(PAGE_ENTER_MS, winui_ease_enter),
+        |this, delta| this.top(px((1.0 - delta) * PAGE_ENTER_OFFSET)),
+    )
+    .into_any_element()
+}
+
+/// 复用 Argus 的图标动作集合：整枚图标只做缩放、旋转与位移，动作结束后回到
+/// 无变换的静止图标，不改变布局，也不循环播放。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IconMotion {
+    Spin(f32),
+    Swing(f32),
+    Nudge(f32, f32),
+    Pop,
+}
+
+fn icon_there_and_back(t: f32) -> f32 {
+    (std::f32::consts::PI * winui_ease_enter(t.clamp(0.0, 1.0))).sin()
+}
+
+impl IconMotion {
+    fn of(icon: IconName) -> Self {
+        match icon {
+            // 齿轮六等分：转 60° 后落回自身形状。
+            IconName::Settings => Self::Spin(-60.0),
+            IconName::RefreshCw => Self::Spin(-360.0),
+            IconName::Download | IconName::ArrowDown | IconName::ChevronDown => {
+                Self::Nudge(0.0, 2.0)
+            }
+            IconName::ArrowUp | IconName::ChevronUp => Self::Nudge(0.0, -2.0),
+            IconName::ExternalLink => Self::Nudge(1.5, -1.5),
+            IconName::Sun | IconName::Moon => Self::Swing(180.0),
+            IconName::Trash => Self::Swing(-10.0),
+            _ => Self::Pop,
+        }
+    }
+
+    fn duration(self) -> Duration {
+        Duration::from_millis(match self {
+            Self::Spin(degrees) if degrees.abs() >= 180.0 => 620,
+            Self::Spin(_) => 420,
+            Self::Swing(_) => 460,
+            Self::Nudge(..) => 420,
+            Self::Pop => 320,
+        })
+    }
+
+    fn played(self, since: Option<Instant>, now: Instant) -> Option<f32> {
+        let t = now.saturating_duration_since(since?).as_secs_f32() / self.duration().as_secs_f32();
+        (t < 1.0).then_some(t.max(0.0))
+    }
+
+    fn pose(self, t: f32) -> IconPose {
+        if t >= 1.0 {
+            return IconPose::REST;
+        }
+        let t = t.max(0.0);
+        match self {
+            Self::Spin(degrees) => IconPose {
+                turn: degrees.to_radians() * (1.0 - winui_ease_move(t)),
+                ..IconPose::REST
+            },
+            Self::Swing(degrees) => IconPose {
+                turn: degrees.to_radians() * icon_there_and_back(t),
+                ..IconPose::REST
+            },
+            Self::Nudge(x, y) => {
+                let far = icon_there_and_back(t);
+                IconPose {
+                    shift: (x * far, y * far),
+                    ..IconPose::REST
+                }
+            }
+            Self::Pop => {
+                let scale = 1.0 + 0.14 * icon_there_and_back(t);
+                IconPose {
+                    scale: (scale, scale),
+                    ..IconPose::REST
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct IconPose {
+    scale: (f32, f32),
+    /// 顺时针弧度。
+    turn: f32,
+    shift: (f32, f32),
+}
+
+impl IconPose {
+    const REST: Self = Self {
+        scale: (1.0, 1.0),
+        turn: 0.0,
+        shift: (0.0, 0.0),
+    };
+
+    fn transformation(self) -> Transformation {
+        Transformation::scale(size(self.scale.0, self.scale.1))
+            .with_rotation(radians(self.turn))
+            .with_translation(point(px(self.shift.0), px(self.shift.1)))
+    }
+}
+
+/// 某个控件图标当前这一次动作：动作序号让每段动画拿到新的 key，`since`
+/// 让重绘时按动作自己的时钟继续，而不是被 GPUI 的动画状态重置。
+#[derive(Clone, Copy, Default)]
+struct IconPlay {
+    plays: u64,
+    since: Option<Instant>,
+}
+
+impl IconPlay {
+    fn trigger(&mut self) {
+        self.plays = self.plays.wrapping_add(1);
+        self.since = Some(Instant::now());
+    }
+
+    fn motion(self, icon: IconName) -> Option<(IconMotion, Instant, u64)> {
+        if WINUI_REDUCE_MOTION.load(Ordering::Relaxed) {
+            return None;
+        }
+        let since = self.since?;
+        let motion = IconMotion::of(icon);
+        motion
+            .played(Some(since), Instant::now())
+            .map(|_| (motion, since, self.plays))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -366,6 +582,10 @@ struct Palette {
     pink: Rgba,
     danger: Rgba,
     hover: Rgba,
+    hover_strong: Rgba,
+    press: Rgba,
+    layer: Rgba,
+    control_checked: Rgba,
     selected: Rgba,
     transparent: Rgba,
 }
@@ -391,6 +611,10 @@ impl Palette {
                 pink: rgb(0xff7aa8),
                 danger: rgb(0xff6a5c),
                 hover: rgba(0xffffff0b),
+                hover_strong: rgba(0xffffff14),
+                press: rgba(0xffffff08),
+                layer: rgba(0xffffff09),
+                control_checked: rgba(0xffffff1f),
                 selected: rgba(0x4cc2ff24),
                 transparent: rgba(0x00000000),
             }
@@ -413,6 +637,10 @@ impl Palette {
                 pink: rgb(0xd6336c),
                 danger: rgb(0xc42b1c),
                 hover: rgba(0x0000000a),
+                hover_strong: rgba(0x0000000f),
+                press: rgba(0x00000012),
+                layer: rgba(0xffffff80),
+                control_checked: rgb(0xffffff),
                 selected: rgba(0x0067c01c),
                 transparent: rgba(0x00000000),
             }
@@ -755,18 +983,31 @@ pub struct AppView {
     nav_from: usize,
     nav_to: usize,
     nav_serial: u64,
+    page_enter: EntranceClock,
+    nav_started: Instant,
+    nav_icon_play: [IconPlay; NAV_PAGES.len()],
+    nav_hovered: Option<usize>,
+    nav_hover_bounds: [Rc<RefCell<Option<Bounds<Pixels>>>>; NAV_PAGES.len()],
     settings_section: SettingsSection,
     settings_nav: SubnavMotion,
+    settings_enter: EntranceClock,
     download_tab: DownloadTab,
     download_nav: SubnavMotion,
+    download_enter: EntranceClock,
     open_select: Option<SelectKind>,
     select_popup_serial: u64,
     accent_select_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     log_select_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     update_channel_select_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     dfn_priority_select_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    fps_select_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     dark: bool,
     display_hz: f32,
+    #[allow(dead_code)]
+    display_observer: Option<Subscription>,
+    sidebar_from: f32,
+    sidebar_to: f32,
+    sidebar_serial: u64,
     // 队列与下载
     queue: Vec<QueueItem>,
     next_id: u64,
@@ -1088,6 +1329,11 @@ impl AppView {
         });
 
         let (tx, rx) = mpsc::channel();
+        let sidebar_width = if config.sidebar_collapsed {
+            SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            SIDEBAR_WIDTH
+        };
         let mut view = Self {
             home,
             config,
@@ -1095,18 +1341,30 @@ impl AppView {
             nav_from: initial_index,
             nav_to: initial_index,
             nav_serial: 0,
+            page_enter: EntranceClock::new(),
+            nav_started: Instant::now(),
+            nav_icon_play: [IconPlay::default(); NAV_PAGES.len()],
+            nav_hovered: None,
+            nav_hover_bounds: std::array::from_fn(|_| Rc::new(RefCell::new(None))),
             settings_section: initial_section,
             settings_nav: SubnavMotion::new(initial_section.index()),
+            settings_enter: EntranceClock::new(),
             download_tab: initial_download_tab,
             download_nav: SubnavMotion::new(initial_download_tab.index()),
+            download_enter: EntranceClock::new(),
             open_select: None,
             select_popup_serial: 0,
             accent_select_bounds: Rc::new(RefCell::new(None)),
             log_select_bounds: Rc::new(RefCell::new(None)),
             update_channel_select_bounds: Rc::new(RefCell::new(None)),
             dfn_priority_select_bounds: Rc::new(RefCell::new(None)),
+            fps_select_bounds: Rc::new(RefCell::new(None)),
             dark,
             display_hz,
+            display_observer: None,
+            sidebar_from: sidebar_width,
+            sidebar_to: sidebar_width,
+            sidebar_serial: 0,
             queue,
             next_id,
             queue_running: false,
@@ -1220,6 +1478,20 @@ impl AppView {
             })
             .detach();
         }
+        // 窗口移动到其他显示器或显示属性变化时立即刷新刷新率，而不是等下一次重绘。
+        let display_observer = cx.entity().downgrade();
+        view.display_observer = Some(window.observe_window_display(move |window, cx| {
+            let _ = display_observer.update(cx, |view, cx| {
+                if let Some(interval) = window.refresh_interval(cx) {
+                    let seconds = interval.as_secs_f32();
+                    if seconds.is_finite() && seconds > 0.0 {
+                        view.display_hz =
+                            (1.0 / seconds).clamp(MOTION_FPS_MIN as f32, MOTION_FPS_MAX as f32);
+                    }
+                }
+                cx.notify();
+            });
+        }));
         if benchmark_enabled {
             view.start_frame_benchmark(window, cx);
         }
@@ -1314,6 +1586,9 @@ impl AppView {
         self.nav_from = self.page.index();
         self.nav_to = page.index();
         self.nav_serial = self.nav_serial.wrapping_add(1);
+        self.nav_started = Instant::now();
+        self.page_enter.restart();
+        self.nav_icon_play[page.index()].trigger();
         self.page = page;
         cx.notify();
     }
@@ -1325,6 +1600,7 @@ impl AppView {
         self.download_nav.from = self.download_tab.index();
         self.download_nav.to = tab.index();
         self.download_nav.serial = self.download_nav.serial.wrapping_add(1);
+        self.download_enter.restart();
         self.download_tab = tab;
         cx.notify();
     }
@@ -1338,6 +1614,7 @@ impl AppView {
         self.settings_nav.from = self.settings_section.index();
         self.settings_nav.to = section.index();
         self.settings_nav.serial = self.settings_nav.serial.wrapping_add(1);
+        self.settings_enter.restart();
         self.settings_section = section;
         cx.notify();
     }
@@ -1345,6 +1622,117 @@ impl AppView {
     fn go_to_download(&mut self, tab: DownloadTab, cx: &mut Context<Self>) {
         self.set_download_tab(tab, cx);
         self.navigate_to(Page::Download, cx);
+    }
+
+    fn effective_motion_fps(&self) -> u32 {
+        effective_motion_fps(self.display_hz, &self.config.fps_limit)
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        let current = if self.config.sidebar_collapsed {
+            SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            SIDEBAR_WIDTH
+        };
+        self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
+        let next = if self.config.sidebar_collapsed {
+            SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            SIDEBAR_WIDTH
+        };
+        self.sidebar_from = current;
+        self.sidebar_to = next;
+        self.sidebar_serial = self.sidebar_serial.wrapping_add(1);
+        self.status_message = match self.config.save(&self.home) {
+            Ok(()) => {
+                if self.config.sidebar_collapsed {
+                    "侧栏已折叠为图标模式".into()
+                } else {
+                    "侧栏已展开".into()
+                }
+            }
+            Err(error) => error,
+        };
+        cx.notify();
+    }
+
+    fn set_frame_rate(&mut self, value: &str, cx: &mut Context<Self>) {
+        self.open_select = None;
+        let next = if value == "auto" {
+            String::new()
+        } else {
+            value.to_string()
+        };
+        if self.config.fps_limit == next {
+            cx.notify();
+            return;
+        }
+        self.config.fps_limit = next;
+        let fps = self.effective_motion_fps();
+        WINUI_MAX_FPS.store(fps, Ordering::Relaxed);
+        let message = if self.config.fps_limit.is_empty() {
+            format!("动效帧率已设为自动（跟随显示器 {fps} Hz）")
+        } else {
+            format!("动效帧率上限已设为 {fps} fps")
+        };
+        self.status_message = match self.config.save(&self.home) {
+            Ok(()) => message,
+            Err(error) => error,
+        };
+        cx.notify();
+    }
+
+    /// 为页面、下载子页与设置子页的进入动画安排首帧计时。
+    ///
+    /// 切换动作只是把时钟置为待启动；真正等新内容的那一帧画完，才在下一帧
+    /// 起点开始计时。这样连续快速切换时，进入动画不会在构建页面的那一帧里
+    /// 被消耗掉，视觉上不会出现“直接跳到一半”的掉帧感。
+    fn schedule_entrances(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_enter.pending && !self.page_enter.scheduled {
+            self.page_enter.scheduled = true;
+            let serial = self.nav_serial;
+            let entity = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = entity.update(cx, |view, cx| {
+                    if view.page_enter.pending && view.nav_serial == serial {
+                        view.page_enter.begin();
+                        cx.notify();
+                    }
+                });
+            });
+        }
+        if self.page == Page::Settings
+            && self.settings_enter.pending
+            && !self.settings_enter.scheduled
+        {
+            self.settings_enter.scheduled = true;
+            let serial = self.settings_nav.serial;
+            let entity = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = entity.update(cx, |view, cx| {
+                    if view.settings_enter.pending && view.settings_nav.serial == serial {
+                        view.settings_enter.begin();
+                        cx.notify();
+                    }
+                });
+            });
+        }
+        if self.page == Page::Download
+            && self.download_enter.pending
+            && !self.download_enter.scheduled
+        {
+            self.download_enter.scheduled = true;
+            let serial = self.download_nav.serial;
+            let entity = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = entity.update(cx, |view, cx| {
+                    if view.download_enter.pending && view.download_nav.serial == serial {
+                        view.download_enter.begin();
+                        cx.notify();
+                    }
+                });
+            });
+        }
     }
 
     fn start_frame_benchmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1367,8 +1755,14 @@ impl AppView {
                 if elapsed.as_secs_f32() >= view.benchmark_seconds {
                     view.benchmark_active = false;
                     let fps = view.benchmark_frames as f64 / elapsed.as_secs_f64().max(0.001);
+                    let target_fps = view.effective_motion_fps();
                     let payload = serde_json::json!({
-                        "target_fps": MOTION_TARGET_FPS,
+                        "target_fps": target_fps,
+                        "fps_mode": if view.config.fps_limit.trim().is_empty() {
+                            "auto"
+                        } else {
+                            "fixed"
+                        },
                         "display_hz": view.display_hz,
                         "frames": view.benchmark_frames,
                         "elapsed_seconds": elapsed.as_secs_f64(),
@@ -2746,9 +3140,11 @@ impl AppView {
     }
 
     fn render_sidebar(&mut self, theme: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let collapsed = self.config.sidebar_collapsed;
         let previous_page = Page::from_index(self.nav_from);
         let mut items: Vec<AnyElement> = Vec::new();
         for page in NAV_PAGES {
+            let index = page.index();
             let active = self.page == page;
             let transitioning = page == self.page || page == previous_page;
             let to_text = if active { theme.ink } else { theme.muted };
@@ -2763,17 +3159,47 @@ impl AppView {
             } else {
                 theme.faint
             };
-            let icon: AnyElement = if transitioning {
+            let color_active =
+                transitioning && self.nav_started.elapsed() < Duration::from_millis(250);
+            let icon_motion = self.nav_icon_play[index].motion(page.icon());
+            let icon: AnyElement = if WINUI_REDUCE_MOTION.load(Ordering::Relaxed) {
+                Icon::new(page.icon())
+                    .size_4()
+                    .text_color(to_icon)
+                    .into_any_element()
+            } else if color_active || icon_motion.is_some() {
+                let color_duration = if color_active { 250 } else { 0 };
+                let motion_duration = icon_motion
+                    .map(|(motion, _, _)| motion.duration().as_millis() as u64)
+                    .unwrap_or(0);
+                let duration = color_duration.max(motion_duration);
+                let key = ElementId::NamedInteger(
+                    SharedString::from(format!("nav-icon-{}-{}", page.label(), self.nav_serial)),
+                    self.nav_icon_play[index].plays,
+                );
+                let nav_started = self.nav_started;
                 Icon::new(page.icon())
                     .size_4()
                     .with_animation(
-                        SharedString::from(format!(
-                            "nav-icon-color-{}-{}",
-                            page.label(),
-                            self.nav_serial
-                        )),
-                        winui_color_motion(),
-                        move |this, delta| this.text_color(mix_rgba(from_icon, to_icon, delta)),
+                        key,
+                        winui_animation(duration, winui_ease_enter),
+                        move |icon, _| {
+                            let mut icon = if color_active {
+                                let t =
+                                    (nav_started.elapsed().as_secs_f32() / 0.25).clamp(0.0, 1.0);
+                                icon.text_color(mix_rgba(from_icon, to_icon, winui_ease_out(t)))
+                            } else {
+                                icon.text_color(to_icon)
+                            };
+                            if let Some((motion, since, _)) = icon_motion {
+                                let t = motion.played(Some(since), Instant::now()).unwrap_or(1.0);
+                                let pose = motion.pose(t);
+                                if pose != IconPose::REST {
+                                    icon = icon.transform(pose.transformation());
+                                }
+                            }
+                            icon
+                        },
                     )
                     .into_any_element()
             } else {
@@ -2799,43 +3225,72 @@ impl AppView {
             } else {
                 txt(page.label(), 13., to_text, FontWeight::MEDIUM).into_any_element()
             };
-            items.push(
-                h_flex()
-                    .id(SharedString::from(format!("nav-{}", page.label())))
-                    .w_full()
-                    .h(px(NAV_ITEM_HEIGHT))
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(14.))
-                    .rounded(px(4.))
-                    .bg(theme.transparent)
-                    .cursor_pointer()
-                    .hover(move |style| {
-                        style.bg(if active {
-                            theme.transparent
-                        } else {
-                            theme.hover
-                        })
+            let bounds_slot = self.nav_hover_bounds[index].clone();
+            let mut item = h_flex()
+                .id(SharedString::from(format!("nav-{}", page.label())))
+                .w_full()
+                .h(px(NAV_ITEM_HEIGHT))
+                .items_center()
+                .gap(px(if collapsed { 0.0 } else { 10.0 }))
+                .px(px(if collapsed { 0.0 } else { 14.0 }))
+                .rounded(px(4.))
+                .bg(theme.transparent)
+                .cursor_pointer()
+                .hover(move |style| {
+                    style.bg(if active {
+                        theme.hover_strong
+                    } else {
+                        theme.hover
                     })
-                    .active(move |style| style.bg(theme.selected))
-                    .on_click(cx.listener(move |this, _, _, cx| this.navigate_to(page, cx)))
-                    .child(icon)
-                    .child(label)
-                    .into_any_element(),
-            );
+                })
+                .active(move |style| style.bg(theme.press))
+                .on_prepaint(move |bounds, _, _| {
+                    *bounds_slot.borrow_mut() = Some(bounds);
+                })
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.nav_hovered = Some(index);
+                        if !cx.reduce_motion() {
+                            this.nav_icon_play[index].trigger();
+                        }
+                    } else if this.nav_hovered == Some(index) {
+                        this.nav_hovered = None;
+                    }
+                    cx.notify();
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.navigate_to(page, cx)))
+                .child(icon);
+            if collapsed {
+                item = item.justify_center();
+            } else {
+                item = item.child(label);
+            }
+            items.push(item.into_any_element());
         }
 
         let from = self.nav_from as f32;
         let to = self.nav_to as f32;
         let step = NAV_ITEM_HEIGHT + NAV_GAP;
-        let selection = div()
+        let mut selection_face = div()
             .absolute()
             .left(px(0.))
+            .right(px(0.))
             .top(px(0.))
-            .w_full()
             .h(px(NAV_ITEM_HEIGHT))
             .rounded(px(4.))
-            .bg(theme.selected)
+            .border_1()
+            .border_color(theme.stroke)
+            .bg(theme.control_checked);
+        if theme.control_checked.a >= 1.0 {
+            selection_face = selection_face.shadow(vec![BoxShadow {
+                color: rgba(0x00000014).into(),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(2.),
+                spread_radius: px(0.),
+                inset: false,
+            }]);
+        }
+        let selection = selection_face
             .with_animation(
                 SharedString::from(format!("nav-selection-{}", self.nav_serial)),
                 winui_move_motion(),
@@ -2848,10 +3303,10 @@ impl AppView {
                 div()
                     .absolute()
                     .left(px(1.))
-                    .top(px((NAV_ITEM_HEIGHT - 20.0) / 2.0))
+                    .top(px((NAV_ITEM_HEIGHT - 16.0) / 2.0))
                     .w(px(3.))
-                    .h(px(20.))
-                    .rounded_full()
+                    .h(px(16.))
+                    .rounded(px(2.))
                     .bg(theme.accent),
             );
         let nav_list = v_flex()
@@ -2912,54 +3367,174 @@ impl AppView {
                 txt("队列停止时会保留进度", 10., theme.faint, FontWeight::NORMAL).into_any_element()
             });
 
-        let theme_button = Button::new("theme-toggle")
-            .outline()
-            .w_full()
-            .icon(if self.dark {
-                IconName::Sun
-            } else {
-                IconName::Moon
-            })
-            .label(if self.dark {
-                "浅色模式"
-            } else {
-                "深色模式"
-            })
-            .tooltip(if self.dark {
-                "切换到浅色主题"
-            } else {
-                "切换到深色主题"
-            })
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)));
+        let theme_icon = if self.dark {
+            IconName::Sun
+        } else {
+            IconName::Moon
+        };
+        let theme_tip = if self.dark {
+            "切换到浅色主题"
+        } else {
+            "切换到深色主题"
+        };
+        let theme_button: AnyElement = if collapsed {
+            Button::new("theme-toggle")
+                .ghost()
+                .icon(theme_icon)
+                .tooltip(theme_tip)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
+                .into_any_element()
+        } else {
+            Button::new("theme-toggle")
+                .outline()
+                .w_full()
+                .icon(theme_icon)
+                .label(if self.dark {
+                    "浅色模式"
+                } else {
+                    "深色模式"
+                })
+                .tooltip(theme_tip)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
+                .into_any_element()
+        };
 
+        let compact_status = v_flex()
+            .w(px(36.))
+            .h(px(36.))
+            .items_center()
+            .justify_center()
+            .gap(px(1.))
+            .rounded(px(4.))
+            .child(dot(state_color))
+            .child(txt(
+                if busy {
+                    format!("{}%", self.active_progress)
+                } else {
+                    "就绪".to_string()
+                },
+                9.5,
+                if busy { state_color } else { theme.faint },
+                FontWeight::MEDIUM,
+            ));
+
+        let collapse_button = Button::new("sidebar-toggle")
+            .ghost()
+            .icon(if collapsed {
+                IconName::PanelLeftOpen
+            } else {
+                IconName::PanelLeftClose
+            })
+            .tooltip(if collapsed {
+                "展开侧栏"
+            } else {
+                "折叠侧栏"
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)));
+
+        let header: AnyElement = if collapsed {
+            h_flex()
+                .w_full()
+                .pt(px(14.))
+                .pb(px(8.))
+                .justify_center()
+                .child(collapse_button)
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .px(px(14.))
+                .pt(px(14.))
+                .pb(px(8.))
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(txt("工作区", 11., theme.faint, FontWeight::SEMIBOLD))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(pill(&format!("{} 项", self.queue.len()), theme.accent))
+                        .child(collapse_button),
+                )
+                .into_any_element()
+        };
+
+        let footer: AnyElement = if collapsed {
+            v_flex()
+                .w_full()
+                .items_center()
+                .px(px(8.))
+                .pb(px(10.))
+                .gap(px(8.))
+                .child(compact_status)
+                .child(theme_button)
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .px(px(8.))
+                .pb(px(10.))
+                .gap(px(8.))
+                .child(status_card)
+                .child(theme_button)
+                .into_any_element()
+        };
+
+        let width_from = self.sidebar_from;
+        let width_to = self.sidebar_to;
         v_flex()
-            .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_shrink_0()
             .bg(theme.bg)
             .border_r_1()
             .border_color(theme.stroke)
-            .child(
-                h_flex()
-                    .px(px(14.))
-                    .pt(px(14.))
-                    .pb(px(8.))
-                    .items_center()
-                    .justify_between()
-                    .child(txt("工作区", 11., theme.faint, FontWeight::SEMIBOLD))
-                    .child(pill(&format!("{} 项", self.queue.len()), theme.accent)),
-            )
+            .child(header)
             .child(div().px(px(8.)).child(nav_list))
             .child(div().flex_1())
-            .child(
-                v_flex()
-                    .px(px(8.))
-                    .pb(px(10.))
-                    .gap(px(8.))
-                    .child(status_card)
-                    .child(theme_button),
+            .child(footer)
+            .with_animation(
+                SharedString::from(format!("sidebar-width-{}", self.sidebar_serial)),
+                winui_animation(167, winui_ease_move),
+                move |this, delta| this.w(px(width_from + (width_to - width_from) * delta)),
             )
             .into_any_element()
+    }
+
+    /// 折叠为图标栏后，悬停导航项时在其右侧显示名称，保持图标可发现。
+    fn render_nav_tooltip(&self, theme: Palette) -> Option<AnyElement> {
+        if !self.config.sidebar_collapsed {
+            return None;
+        }
+        let index = self.nav_hovered?;
+        let page = NAV_PAGES.get(index).copied()?;
+        let bounds = (*self.nav_hover_bounds.get(index)?.borrow()).clone()?;
+        let tip = h_flex()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(4.))
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.stroke)
+            .shadow(vec![BoxShadow {
+                color: rgba(0x00000059).into(),
+                offset: point(px(0.), px(4.)),
+                blur_radius: px(12.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .occlude()
+            .child(txt(page.label(), 12., theme.ink, FontWeight::MEDIUM))
+            .into_any_element();
+        Some(
+            deferred(
+                anchored()
+                    .position(point(bounds.right() + px(8.), bounds.top() + px(7.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(tip),
+            )
+            .into_any_element(),
+        )
     }
 
     fn render_select_popup(&self, theme: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2970,41 +3545,77 @@ impl AppView {
                 SelectKind::LogLevel => &self.log_select_bounds,
                 SelectKind::UpdateChannel => &self.update_channel_select_bounds,
                 SelectKind::QualityPriority => &self.dfn_priority_select_bounds,
+                SelectKind::FrameRate => &self.fps_select_bounds,
             };
             slot.borrow().clone()?
         };
-        let options: Vec<(&'static str, &'static str)> = match kind {
-            SelectKind::AccentSource => vec![("manual", "手动选择"), ("system", "跟随 Windows")],
-            SelectKind::LogLevel => vec![("simple", "简洁"), ("detail", "详细")],
+        let options: Vec<(String, String)> = match kind {
+            SelectKind::AccentSource => vec![
+                ("manual".to_string(), "手动选择".to_string()),
+                ("system".to_string(), "跟随 Windows".to_string()),
+            ],
+            SelectKind::LogLevel => vec![
+                ("simple".to_string(), "简洁".to_string()),
+                ("detail".to_string(), "详细".to_string()),
+            ],
             SelectKind::UpdateChannel => {
                 vec![
-                    ("github-raw", "GitHub Raw（备用）"),
-                    ("github-mirror", "GitHub 国内镜像（默认）"),
+                    ("github-raw".to_string(), "GitHub Raw（备用）".to_string()),
+                    (
+                        "github-mirror".to_string(),
+                        "GitHub 国内镜像（默认）".to_string(),
+                    ),
                 ]
             }
             SelectKind::QualityPriority => {
-                let mut options = vec![("auto", "自动（最高清晰度）")];
-                options.extend(QUALITY_VALUES.iter().map(|(value, _)| (*value, *value)));
+                let mut options = vec![("auto".to_string(), "自动（最高清晰度）".to_string())];
+                options.extend(
+                    QUALITY_VALUES
+                        .iter()
+                        .map(|(value, _)| (value.to_string(), value.to_string())),
+                );
+                options
+            }
+            SelectKind::FrameRate => {
+                let mut options = vec![(
+                    "auto".to_string(),
+                    format!("自动（当前 {:.0} Hz）", self.display_hz.round()),
+                )];
+                options.extend(
+                    MOTION_FPS_PRESETS
+                        .iter()
+                        .map(|value| (value.to_string(), format!("{value} fps"))),
+                );
+                if let Some(value) = configured_motion_fps(&self.config.fps_limit) {
+                    if !MOTION_FPS_PRESETS.contains(&value) {
+                        options.push((value.to_string(), format!("{value} fps（自定义）")));
+                    }
+                }
                 options
             }
         };
-        let current = match kind {
+        let current: String = match kind {
             SelectKind::AccentSource => {
                 if self.config.accent_follow_system {
-                    "system"
+                    "system".to_string()
                 } else {
-                    "manual"
+                    "manual".to_string()
                 }
             }
             SelectKind::LogLevel => {
                 if self.config.log_level.eq_ignore_ascii_case("detail") {
-                    "detail"
+                    "detail".to_string()
                 } else {
-                    "simple"
+                    "simple".to_string()
                 }
             }
-            SelectKind::UpdateChannel => self.config.update_channel().id(),
-            SelectKind::QualityPriority => quality_priority_option(&self.config.dfn_priority),
+            SelectKind::UpdateChannel => self.config.update_channel().id().to_string(),
+            SelectKind::QualityPriority => {
+                quality_priority_option(&self.config.dfn_priority).to_string()
+            }
+            SelectKind::FrameRate => configured_motion_fps(&self.config.fps_limit)
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "auto".to_string()),
         };
         let option_count = options.len();
         let menu_height =
@@ -3013,7 +3624,7 @@ impl AppView {
         for (value, label) in options {
             let selected = current == value;
             let bg = if selected {
-                theme.selected
+                theme.control_checked
             } else {
                 theme.transparent
             };
@@ -3029,12 +3640,12 @@ impl AppView {
                     .bg(bg)
                     .hover(move |style| {
                         style.bg(if selected {
-                            theme.selected
+                            theme.control_checked
                         } else {
                             theme.hover
                         })
                     })
-                    .active(move |style| style.bg(theme.selected))
+                    .active(move |style| style.bg(theme.press))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_select = None;
@@ -3042,9 +3653,10 @@ impl AppView {
                             SelectKind::AccentSource => {
                                 this.set_accent_follow_system(value == "system", cx)
                             }
-                            SelectKind::LogLevel => this.set_log_level(value, cx),
-                            SelectKind::UpdateChannel => this.set_update_channel(value, cx),
-                            SelectKind::QualityPriority => this.set_quality_priority(value, cx),
+                            SelectKind::LogLevel => this.set_log_level(&value, cx),
+                            SelectKind::UpdateChannel => this.set_update_channel(&value, cx),
+                            SelectKind::QualityPriority => this.set_quality_priority(&value, cx),
+                            SelectKind::FrameRate => this.set_frame_rate(&value, cx),
                         }
                         cx.notify();
                     }))
@@ -3933,21 +4545,17 @@ impl AppView {
             DownloadTab::Single => self.render_download_single_content(theme, cx),
             DownloadTab::Queue => self.render_download_queue_content(theme, cx),
         };
-        let content = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .min_h(px(0.))
-            .child(content)
-            .with_animation(
-                SharedString::from(format!(
-                    "download-tab-transition-{}",
-                    self.download_nav.serial
-                )),
-                winui_page_motion(),
-                |this, delta| this.relative().top(px((1.0 - delta) * 24.0)),
-            );
+        let content = entrance_animated(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .child(content),
+            "download-enter",
+            &self.download_enter,
+        );
         v_flex()
             .flex_1()
             .min_h(px(0.))
@@ -3986,6 +4594,11 @@ impl AppView {
             .relative()
             .w_full()
             .gap(px(SECONDARY_NAV_GAP))
+            .p(px(SECONDARY_TRACK_PADDING))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.stroke)
+            .bg(theme.layer)
             .child(selection)
             .children(items);
         v_flex()
@@ -5643,6 +6256,11 @@ impl AppView {
             .relative()
             .w_full()
             .gap(px(SECONDARY_NAV_GAP))
+            .p(px(SECONDARY_TRACK_PADDING))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.stroke)
+            .bg(theme.layer)
             .child(selection)
             .children(items);
         v_flex()
@@ -6113,6 +6731,81 @@ impl AppView {
                     ));
                 }
                 let current_accent = accent_color(&self.config, self.dark);
+                let fps_fixed = configured_motion_fps(&self.config.fps_limit);
+                let fps_effective = self.effective_motion_fps();
+                let fps_trigger = winui_select_trigger(
+                    "frame-rate-trigger",
+                    &match fps_fixed {
+                        Some(value) => format!("{value} fps（固定）"),
+                        None => format!("自动（{:.0} Hz）", self.display_hz.round()),
+                    },
+                    self.open_select == Some(SelectKind::FrameRate),
+                    self.fps_select_bounds.clone(),
+                    theme,
+                    cx,
+                    SelectKind::FrameRate,
+                );
+                let fps_rows = vec![
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(16.))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(3.))
+                                .child(txt(
+                                    "显示器刷新率",
+                                    13.,
+                                    theme.ink,
+                                    FontWeight::MEDIUM,
+                                ))
+                                .child(txt(
+                                    "自动读取窗口所在显示器的刷新率；更换显示器或刷新率变化后自动跟随。",
+                                    11.,
+                                    theme.faint,
+                                    FontWeight::NORMAL,
+                                )),
+                        )
+                        .child(pill(
+                            &format!("{:.0} Hz", self.display_hz.round()),
+                            theme.accent,
+                        ))
+                        .into_any_element(),
+                    option_row(
+                        "动效帧率上限",
+                        "默认自动跟随显示器刷新率；也可以固定为常用上限，选择后立即生效并保存。",
+                        theme,
+                        fps_trigger,
+                    ),
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(16.))
+                        .child(txt(
+                            format!(
+                                "当前有效动效帧率：{fps_effective} fps（{}）",
+                                if fps_fixed.is_some() {
+                                    "固定上限"
+                                } else {
+                                    "自动跟随显示器"
+                                }
+                            ),
+                            11.5,
+                            theme.muted,
+                            FontWeight::NORMAL,
+                        ))
+                        .child(txt(
+                            format!("范围 {MOTION_FPS_MIN}–{MOTION_FPS_MAX} fps"),
+                            11.,
+                            theme.faint,
+                            FontWeight::NORMAL,
+                        ))
+                        .into_any_element(),
+                ];
                 let appearance_rows = vec![
                     h_flex()
                         .w_full()
@@ -6214,6 +6907,12 @@ impl AppView {
                         appearance_rows,
                     ))
                     .child(section_card(
+                        "界面与动效",
+                        "动效帧率会随显示器刷新率自动选择，也可固定上限；调整后立即生效。",
+                        theme,
+                        fps_rows,
+                    ))
+                    .child(section_card(
                         "凭证",
                         "凭证仅保存在本机，不会上传到任何第三方服务；保存设置后立即生效。",
                         theme,
@@ -6228,14 +6927,8 @@ impl AppView {
                     .into_any_element()
             }
         };
-        let content = div().child(content).with_animation(
-            SharedString::from(format!(
-                "settings-section-transition-{}",
-                self.settings_nav.serial
-            )),
-            winui_page_motion(),
-            |this, delta| this.relative().top(px((1.0 - delta) * 24.0)),
-        );
+        let content =
+            entrance_animated(div().child(content), "settings-enter", &self.settings_enter);
         v_flex()
             .id("settings-scroll")
             .flex_1()
@@ -7024,33 +7717,35 @@ fn secondary_selection(id_prefix: &str, motion: &SubnavMotion, theme: Palette) -
     let to = motion.to as f32;
     let item_height = SECONDARY_ITEM_HEIGHT;
     let step = item_height + SECONDARY_NAV_GAP;
-    div()
+    let ring = 1.0;
+    let mut pill = div()
         .absolute()
-        .left(px(0.))
+        .left(px(SECONDARY_TRACK_PADDING - ring))
+        .right(px(SECONDARY_TRACK_PADDING - ring))
         .top(px(0.))
-        .w_full()
-        .h(px(item_height))
-        .rounded(px(4.))
-        .bg(theme.selected)
-        .with_animation(
-            SharedString::from(format!("{id_prefix}-selection-{}", motion.serial)),
-            winui_move_motion(),
-            move |this, delta| {
-                let position = from + (to - from) * delta;
-                this.top(px(position * step))
-            },
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(2.))
-                .top(px((item_height - 18.0) / 2.0))
-                .w(px(3.))
-                .h(px(18.))
-                .rounded_full()
-                .bg(theme.accent),
-        )
-        .into_any_element()
+        .h(px(item_height + ring * 2.0))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(theme.stroke)
+        .child(div().size_full().rounded(px(4.)).bg(theme.control_checked));
+    if theme.control_checked.a >= 1.0 {
+        pill = pill.shadow(vec![BoxShadow {
+            color: rgba(0x00000014).into(),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(2.),
+            spread_radius: px(0.),
+            inset: false,
+        }]);
+    }
+    pill.with_animation(
+        SharedString::from(format!("{id_prefix}-selection-{}", motion.serial)),
+        winui_move_motion(),
+        move |this, delta| {
+            let position = from + (to - from) * delta;
+            this.top(px(SECONDARY_TRACK_PADDING - ring + position * step))
+        },
+    )
+    .into_any_element()
 }
 
 fn secondary_nav_item<F>(
@@ -7093,12 +7788,12 @@ where
         .cursor_pointer()
         .hover(move |style| {
             style.bg(if active {
-                theme.transparent
+                theme.hover_strong
             } else {
                 theme.hover
             })
         })
-        .active(move |style| style.bg(theme.selected))
+        .active(move |style| style.bg(theme.press))
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
         .child(label_element)
         .into_any_element()
@@ -7564,8 +8259,22 @@ fn render_qr(url: &str, _theme: Palette) -> AnyElement {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         WINUI_REDUCE_MOTION.store(cx.reduce_motion(), Ordering::Relaxed);
+        if let Some(interval) = window.refresh_interval(cx) {
+            let seconds = interval.as_secs_f32();
+            if seconds.is_finite() && seconds > 0.0 {
+                self.display_hz =
+                    (1.0 / seconds).clamp(MOTION_FPS_MIN as f32, MOTION_FPS_MAX as f32);
+            }
+        }
+        WINUI_MAX_FPS.store(self.effective_motion_fps(), Ordering::Relaxed);
+        if cx.reduce_motion() {
+            self.page_enter.settle();
+            self.settings_enter.settle();
+            self.download_enter.settle();
+        }
+        self.schedule_entrances(window, cx);
         let theme = Palette::for_mode(self.dark, accent_color(&self.config, self.dark));
         if !matches!(self.startup_state, StartupState::Ready) {
             return self.render_startup_gate(theme, cx);
@@ -7579,19 +8288,19 @@ impl Render for AppView {
             Page::Settings => self.render_settings_page(theme, cx),
             Page::About => self.render_about_page(theme, cx),
         };
-        let content = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .child(content)
-            .with_animation(
-                SharedString::from(format!("page-transition-{}", self.nav_serial)),
-                winui_page_motion(),
-                |this, delta| this.relative().top(px((1.0 - delta) * 24.0)),
-            );
+        let content = entrance_animated(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .child(content),
+            "page-enter",
+            &self.page_enter,
+        );
         let statusbar = self.render_statusbar(theme);
         let popup = self.render_select_popup(theme, cx);
+        let nav_tooltip = self.render_nav_tooltip(theme);
         let mut root = div()
             .flex()
             .flex_col()
@@ -7619,6 +8328,9 @@ impl Render for AppView {
                     ),
             )
             .child(statusbar);
+        if let Some(nav_tooltip) = nav_tooltip {
+            root = root.child(nav_tooltip);
+        }
         if self.open_select.is_some() {
             root = root.child(
                 deferred(
@@ -7694,13 +8406,15 @@ impl Render for AppView {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCENT_PRESETS, DownloadTab, NAV_PAGES, Page, RequestSequence, UpdateDialogKind,
-        UpdateStatus, accent_color, accent_hex, accent_on_color, closest_accent_preset,
+        ACCENT_PRESETS, DownloadTab, IconMotion, IconPose, NAV_PAGES, Page, RequestSequence,
+        UpdateDialogKind, UpdateStatus, accent_color, accent_hex, accent_on_color,
+        closest_accent_preset, configured_motion_fps, effective_motion_fps, icon_there_and_back,
         quality_priority_label, quality_priority_option, queue_update_dialog,
         should_load_update_links, single_target, update_status, winui_ease, winui_ease_enter,
         winui_ease_move,
     };
     use crate::model::{Config, DEFAULT_DFN_PRIORITY, RemoteInfo};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn quality_priority_dropdown_maps_auto_and_explicit_values() {
@@ -7909,5 +8623,52 @@ mod tests {
         assert!(!mirror_tests.is_current(old_mirror));
         assert!(mirror_tests.is_current(new_mirror));
         assert!(requests.is_current(after_cancel));
+    }
+
+    #[test]
+    fn motion_frame_rate_follows_display_unless_fixed() {
+        assert_eq!(effective_motion_fps(59.94, ""), 60);
+        assert_eq!(effective_motion_fps(179.99998, ""), 180);
+        assert_eq!(effective_motion_fps(144.0, "invalid"), 144);
+        assert_eq!(effective_motion_fps(144.0, "0"), 144);
+        assert_eq!(effective_motion_fps(59.94, "120"), 120);
+        assert_eq!(effective_motion_fps(180.0, "60"), 60);
+        assert_eq!(effective_motion_fps(60.0, "999"), 360);
+        assert_eq!(effective_motion_fps(60.0, "1"), 24);
+        assert_eq!(configured_motion_fps(" 120 "), Some(120));
+        assert_eq!(configured_motion_fps(""), None);
+        assert_eq!(configured_motion_fps("0"), None);
+    }
+
+    #[test]
+    fn icon_motion_tracks_argus_poses_and_returns_to_rest() {
+        let since = Instant::now();
+        let at = |ms: u64| since + Duration::from_millis(ms);
+        for (motion, total_ms) in [
+            (IconMotion::Spin(-60.0), 420u64),
+            (IconMotion::Swing(-40.0), 460),
+            (IconMotion::Nudge(0.0, 2.0), 420),
+            (IconMotion::Pop, 320),
+        ] {
+            assert_eq!(motion.played(None, at(0)), None);
+            assert_eq!(motion.pose(1.0), IconPose::REST);
+            assert_eq!(motion.played(Some(since), at(total_ms)), None);
+        }
+        let spin = IconMotion::Spin(-60.0);
+        let t = spin.played(Some(since), at(210)).unwrap();
+        assert!((t - 0.5).abs() < 0.001);
+        let expected = (-60.0f32).to_radians() * (1.0 - winui_ease_move(t));
+        assert!((spin.pose(t).turn - expected).abs() < 0.001);
+
+        let nudge = IconMotion::Nudge(0.0, 2.0);
+        let pose = nudge.pose(0.5);
+        assert!(pose.shift.0.abs() < 0.001);
+        assert!((pose.shift.1 - 2.0 * icon_there_and_back(0.5)).abs() < 0.001);
+
+        let pop = IconMotion::Pop;
+        assert_eq!(pop.pose(0.0), IconPose::REST);
+        let pose = pop.pose(0.25);
+        assert!((pose.scale.0 - pose.scale.1).abs() < 0.001);
+        assert!(pose.scale.0 > 1.0);
     }
 }
