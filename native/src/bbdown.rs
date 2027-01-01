@@ -35,17 +35,30 @@ impl ProcessControl {
         self.stopped.store(true, Ordering::SeqCst);
         let pid = self.pid.load(Ordering::SeqCst);
         if pid != 0 {
-            let _ = Command::new("taskkill.exe")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+            Self::terminate_pid(pid);
         }
     }
 
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// 登记新启动的子进程。若停止信号恰好落在启动与登记之间，立即补发结束命令，
+    /// 避免子进程在点击停止后继续运行。
+    fn attach_child(&self, pid: u32) {
+        self.pid.store(pid, Ordering::SeqCst);
+        if self.is_stopped() {
+            Self::terminate_pid(pid);
+        }
+    }
+
+    fn terminate_pid(pid: u32) {
+        let _ = Command::new("taskkill.exe")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
     }
 }
 
@@ -196,7 +209,7 @@ fn audio_files(root: &Path, started_at: chrono::DateTime<chrono::Local>) -> Vec<
                 let Ok(meta) = fs::metadata(&path) else {
                     continue;
                 };
-                if meta.len() < 64 * 1024 {
+                if meta.len() == 0 {
                     continue;
                 }
                 let Ok(modified) = meta.modified() else {
@@ -215,25 +228,41 @@ fn audio_files(root: &Path, started_at: chrono::DateTime<chrono::Local>) -> Vec<
     found.into_iter().map(|(_, path)| path).collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioConversion {
+    Converted,
+    AlreadyMp3,
+    MissingAudio,
+    Failed,
+    Stopped,
+}
+
 fn convert_audio_files(
     home: &Path,
     cfg: &Config,
     started_at: chrono::DateTime<chrono::Local>,
+    control: &ProcessControl,
     on_log: &impl Fn(String),
-) -> (bool, bool) {
+) -> AudioConversion {
+    if control.is_stopped() {
+        return AudioConversion::Stopped;
+    }
     let root = cfg.work_dir(home);
     let files = audio_files(&root, started_at);
     if files.is_empty() {
-        return (true, false);
+        return AudioConversion::MissingAudio;
     }
     let ffmpeg = cfg.ffmpeg_path(home);
     if !ffmpeg.is_file() {
         on_log("MP3 转换失败：未找到 ffmpeg.exe".into());
-        return (false, true);
+        return AudioConversion::Failed;
     }
     let mut success = true;
     let mut attempted = false;
     for source in files {
+        if control.is_stopped() {
+            return AudioConversion::Stopped;
+        }
         if source
             .extension()
             .and_then(|ext| ext.to_str())
@@ -250,7 +279,7 @@ fn convert_audio_files(
                 .map(|n| n.to_string_lossy())
                 .unwrap_or_default()
         ));
-        let output = Command::new(&ffmpeg)
+        let child = Command::new(&ffmpeg)
             .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
             .arg(&source)
             .args(["-vn", "-codec:a", "libmp3lame", "-q:a", "2"])
@@ -258,29 +287,150 @@ fn convert_audio_files(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        match output {
-            Ok(output) if output.status.success() && destination.is_file() => {
-                let _ = fs::remove_file(&source);
-            }
-            Ok(output) => {
-                let detail = format!(
-                    "{}{}",
-                    decode_bytes(&output.stdout),
-                    decode_bytes(&output.stderr)
-                );
-                let detail = detail.trim();
-                let detail: String = detail.chars().take(300).collect();
-                on_log(format!("MP3 转换失败: {detail}"));
+            .spawn();
+        let child = match child {
+            Ok(child) => child,
+            Err(_) if control.is_stopped() => return AudioConversion::Stopped,
+            Err(error) => {
+                on_log(format!("MP3 转换异常: {error}"));
                 success = false;
+                continue;
             }
-            Err(err) => {
-                on_log(format!("MP3 转换异常: {err}"));
+        };
+        control.attach_child(child.id());
+        let output = child.wait_with_output();
+        control.pid.store(0, Ordering::SeqCst);
+        if control.is_stopped() {
+            let _ = fs::remove_file(&destination);
+            return AudioConversion::Stopped;
+        }
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                let _ = fs::remove_file(&destination);
+                on_log(format!("等待 MP3 转换进程失败: {error}"));
                 success = false;
+                continue;
+            }
+        };
+        let destination_ready = output.status.success()
+            && fs::metadata(&destination)
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false);
+        if destination_ready {
+            let _ = fs::remove_file(&source);
+        } else {
+            let _ = fs::remove_file(&destination);
+            let detail = format!(
+                "{}{}",
+                decode_bytes(&output.stdout),
+                decode_bytes(&output.stderr)
+            );
+            let detail = detail.trim();
+            let detail: String = detail.chars().take(300).collect();
+            on_log(format!("MP3 转换失败: {detail}"));
+            success = false;
+        }
+    }
+    if !success {
+        AudioConversion::Failed
+    } else if attempted {
+        AudioConversion::Converted
+    } else {
+        AudioConversion::AlreadyMp3
+    }
+}
+
+fn finalize_successful_download(
+    home: &Path,
+    cfg: &Config,
+    item: &QueueItem,
+    control: &ProcessControl,
+    started_at: chrono::DateTime<chrono::Local>,
+    on_log: &impl Fn(String),
+) -> TaskResult {
+    let staging = cfg.work_dir(home);
+    let mut message = "下载完成".to_string();
+    let mut conversion_failure: Option<&'static str> = None;
+    let mut original_audio_preserved = false;
+    if item.audio_mp3 {
+        match convert_audio_files(home, cfg, started_at, control, on_log) {
+            AudioConversion::Converted => message = "下载完成 · MP3 转换完成".into(),
+            AudioConversion::AlreadyMp3 => message = "下载完成 · 音频已是 MP3 格式".into(),
+            AudioConversion::MissingAudio => {
+                conversion_failure = Some("下载结束，但未找到可转换的音频文件");
+            }
+            AudioConversion::Failed => {
+                conversion_failure = Some("下载完成，但部分或全部 MP3 转换失败（请检查 ffmpeg）");
+                original_audio_preserved = true;
+            }
+            AudioConversion::Stopped => {
+                let _ = fs::remove_dir_all(&staging);
+                return TaskResult {
+                    status: QueueStatus::Stopped,
+                    message: "已停止下载（MP3 转换已中止）".into(),
+                    output_file: String::new(),
+                    output_dir: String::new(),
+                };
             }
         }
     }
-    (success, attempted)
+
+    let (output_file, output_dir) = match collect_outputs(cfg, home, started_at) {
+        Ok(outputs) => outputs,
+        Err(error) => {
+            let message = conversion_failure
+                .map(|reason| format!("{reason}；{error}"))
+                .unwrap_or(error);
+            return TaskResult {
+                status: QueueStatus::Failed,
+                message,
+                output_file: String::new(),
+                output_dir: String::new(),
+            };
+        }
+    };
+    if output_file.is_empty() {
+        let reason = conversion_failure.unwrap_or("下载结束，但未找到可归集的媒体文件");
+        return TaskResult {
+            status: QueueStatus::Failed,
+            message: format!(
+                "{reason}；暂存内容保留在 {}，请检查下载日志",
+                staging.display()
+            ),
+            output_file: String::new(),
+            output_dir: String::new(),
+        };
+    }
+
+    if let Err(error) = fs::remove_dir_all(&staging) {
+        on_log(format!(
+            "下载已完成，但清理暂存目录失败（{}）：{error}",
+            staging.display()
+        ));
+    }
+    if item.open_folder && !output_dir.is_empty() {
+        let _ = open_dir(Path::new(&output_dir));
+    }
+    if let Some(reason) = conversion_failure {
+        let detail = if original_audio_preserved {
+            "未能转换的原始音频已保留"
+        } else {
+            "其他已识别的下载产物已归集"
+        };
+        return TaskResult {
+            status: QueueStatus::Failed,
+            message: format!("{reason}；{detail}在 {output_dir}"),
+            output_file,
+            output_dir,
+        };
+    }
+    TaskResult {
+        status: QueueStatus::Success,
+        message,
+        output_file,
+        output_dir,
+    }
 }
 
 /// 下载一条队列任务。BBDown 的 stdout/stderr 在独立线程中读取并逐行回调，
@@ -354,7 +504,7 @@ pub fn run_task(
                 return TaskResult::failed(format!("启动 BBDown 失败：{err}"));
             }
         };
-        control.pid.store(child.id(), Ordering::SeqCst);
+        control.attach_child(child.id());
 
         let (line_tx, line_rx) = mpsc::channel::<String>();
         if let Some(stdout) = child.stdout.take() {
@@ -424,28 +574,7 @@ pub fn run_task(
     }
 
     on_progress(100);
-    let mut message = "下载完成".to_string();
-    if item.audio_mp3 {
-        let (ok, attempted) = convert_audio_files(home, &run_cfg, started_at, on_log);
-        if !ok {
-            message = "下载完成，但 MP3 转换失败（请检查 ffmpeg）".into();
-        } else if attempted {
-            message = "下载完成 · MP3 转换完成".into();
-        } else {
-            message = "下载完成 · 未发现需要转换的新音频".into();
-        }
-    }
-    let (output_file, output_dir) = collect_outputs(&run_cfg, home, started_at);
-    let _ = fs::remove_dir_all(&staging);
-    if item.open_folder && !output_dir.is_empty() {
-        let _ = open_dir(Path::new(&output_dir));
-    }
-    TaskResult {
-        status: QueueStatus::Success,
-        message,
-        output_file,
-        output_dir,
-    }
+    finalize_successful_download(home, &run_cfg, item, control, started_at, on_log)
 }
 
 pub fn extract_title(line: &str) -> Option<String> {
@@ -493,5 +622,132 @@ mod tests {
         let control = ProcessControl::new();
         assert!(!control.is_stopped());
         assert_eq!(control.pid.load(Ordering::SeqCst), 0);
+    }
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new(name: &str) -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join(".test-tmp")
+                .join(format!("{name}-{}-{nonce}", std::process::id()));
+            fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn staged_config(root: &TestDirectory) -> Config {
+        let staging = root.0.join("staging");
+        let output = root.0.join("output");
+        fs::create_dir_all(&staging).unwrap();
+        Config {
+            work_dir: staging.to_string_lossy().into_owned(),
+            output_dir: output.to_string_lossy().into_owned(),
+            ffmpeg_path: root
+                .0
+                .join("missing-ffmpeg.exe")
+                .to_string_lossy()
+                .into_owned(),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn mp3_conversion_failure_is_failed_and_preserves_original_audio() {
+        let root = TestDirectory::new("mp3-failure");
+        let cfg = staged_config(&root);
+        let staging = cfg.work_dir(&root.0);
+        fs::write(staging.join("sound.m4a"), vec![7u8; 1024]).unwrap();
+        let mut item = QueueItem::new(1, "BV1test".into());
+        item.audio_mp3 = true;
+        let logs = std::cell::RefCell::new(Vec::new());
+
+        let result = finalize_successful_download(
+            &root.0,
+            &cfg,
+            &item,
+            &ProcessControl::new(),
+            chrono::Local::now(),
+            &|line| logs.borrow_mut().push(line),
+        );
+
+        assert_eq!(result.status, QueueStatus::Failed, "{}", result.message);
+        assert!(
+            result.message.contains("MP3 转换失败"),
+            "{}",
+            result.message
+        );
+        let kept = root.0.join("output").join("sound.m4a");
+        assert_eq!(fs::read(&kept).unwrap(), vec![7u8; 1024]);
+        assert_eq!(PathBuf::from(&result.output_file), kept);
+        assert!(!staging.exists());
+        assert!(
+            logs.borrow()
+                .iter()
+                .any(|line| line.contains("未找到 ffmpeg.exe"))
+        );
+    }
+
+    #[test]
+    fn stopping_before_conversion_returns_stopped_without_success() {
+        let root = TestDirectory::new("mp3-stop");
+        let cfg = staged_config(&root);
+        let staging = cfg.work_dir(&root.0);
+        fs::write(staging.join("sound.m4a"), vec![3u8; 1024]).unwrap();
+        let mut item = QueueItem::new(1, "BV1test".into());
+        item.audio_mp3 = true;
+        let control = ProcessControl::new();
+        control.stop();
+
+        let result = finalize_successful_download(
+            &root.0,
+            &cfg,
+            &item,
+            &control,
+            chrono::Local::now(),
+            &|_| {},
+        );
+
+        assert_eq!(result.status, QueueStatus::Stopped);
+        assert!(!root.0.join("output").join("sound.mp3").exists());
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn successful_download_keeps_short_media_and_sidecars() {
+        let root = TestDirectory::new("short-output");
+        let cfg = staged_config(&root);
+        let staging = cfg.work_dir(&root.0);
+        fs::write(staging.join("short.mp4"), b"tiny valid output").unwrap();
+        fs::write(staging.join("short.danmaku.xml"), b"<i/>").unwrap();
+        let item = QueueItem::new(1, "BV1test".into());
+
+        let result = finalize_successful_download(
+            &root.0,
+            &cfg,
+            &item,
+            &ProcessControl::new(),
+            chrono::Local::now(),
+            &|_| {},
+        );
+
+        assert_eq!(result.status, QueueStatus::Success, "{}", result.message);
+        assert_eq!(fs::read(&result.output_file).unwrap(), b"tiny valid output");
+        assert_eq!(
+            fs::read(root.0.join("output").join("short.danmaku.xml")).unwrap(),
+            b"<i/>"
+        );
+        assert!(!staging.exists());
     }
 }

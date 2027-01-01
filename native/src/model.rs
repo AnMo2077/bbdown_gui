@@ -887,14 +887,17 @@ pub fn parse_update_links(payload: &Value) -> Vec<UpdateLink> {
 }
 
 /// 把本次下载生成的视频/文件夹移动到归集目录，并返回最新的媒体文件。
+///
+/// `cfg.work_dir` 必须是本任务独占的暂存目录。归集失败时返回错误，调用方不得删除
+/// 暂存目录；已经成功移走的文件仍在目标目录中。
 pub fn collect_outputs(
     cfg: &Config,
     home: &Path,
     started_at: chrono::DateTime<chrono::Local>,
-) -> (String, String) {
+) -> Result<(String, String), String> {
     const MEDIA_EXTENSIONS: &[&str] = &[
-        ".mp4", ".mkv", ".flv", ".webm", ".ts", ".avi", ".m4a", ".aac", ".flac", ".wav", ".ogg",
-        ".opus", ".wma", ".eac3", ".ac3", ".mp3",
+        ".mp4", ".mkv", ".flv", ".webm", ".ts", ".m4s", ".avi", ".m4a", ".aac", ".flac", ".wav",
+        ".ogg", ".opus", ".wma", ".eac3", ".ac3", ".mp3",
     ];
     fn is_media(path: &Path) -> bool {
         let name = path
@@ -908,7 +911,7 @@ pub fn collect_outputs(
         let Ok(meta) = fs::metadata(path) else {
             return false;
         };
-        if meta.len() < 64 * 1024 {
+        if meta.len() == 0 {
             return false;
         }
         let Ok(modified) = meta.modified() else {
@@ -952,9 +955,12 @@ pub fn collect_outputs(
 
     let source = cfg.work_dir(home);
     let target = cfg.output_dir(home);
-    let _ = fs::create_dir_all(&target);
-    let source_abs = fs::canonicalize(&source).unwrap_or_else(|_| source.clone());
-    let target_abs = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    fs::create_dir_all(&target)
+        .map_err(|error| format!("无法创建归集目录 {}：{error}", target.display()))?;
+    let source_abs = fs::canonicalize(&source)
+        .map_err(|error| format!("无法读取暂存目录 {}：{error}", source.display()))?;
+    let target_abs = fs::canonicalize(&target)
+        .map_err(|error| format!("无法读取归集目录 {}：{error}", target.display()))?;
     let mut moved: Vec<PathBuf> = Vec::new();
 
     fn copy_dir(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -972,65 +978,86 @@ pub fn collect_outputs(
         Ok(())
     }
 
-    fn move_entry(source: &Path, destination: &Path) -> bool {
+    fn move_entry(source: &Path, destination: &Path) -> Result<(), String> {
         if fs::rename(source, destination).is_ok() {
-            return true;
+            return Ok(());
         }
         // rename 不能跨盘符；回退为复制后删除，保证归集目录可在另一块磁盘。
-        match fs::metadata(source) {
-            Ok(meta) if meta.is_dir() => {
-                if copy_dir(source, destination).is_ok() {
-                    let _ = fs::remove_dir_all(source);
-                    true
-                } else {
-                    let _ = fs::remove_dir_all(destination);
-                    false
-                }
+        let meta = fs::metadata(source).map_err(|error| format!("无法读取待归集文件：{error}"))?;
+        if meta.is_dir() {
+            if let Err(error) = copy_dir(source, destination) {
+                let _ = fs::remove_dir_all(destination);
+                return Err(format!("复制目录失败：{error}"));
             }
-            Ok(_) => {
-                if fs::copy(source, destination).is_ok() {
-                    let _ = fs::remove_file(source);
-                    true
-                } else {
-                    false
-                }
-            }
-            Err(_) => false,
+            return fs::remove_dir_all(source)
+                .map_err(|error| format!("目录已复制但无法清理暂存内容：{error}"));
         }
+        let copied = match fs::copy(source, destination) {
+            Ok(copied) => copied,
+            Err(error) => {
+                let _ = fs::remove_file(destination);
+                return Err(format!("复制文件失败：{error}"));
+            }
+        };
+        if copied != meta.len() {
+            let _ = fs::remove_file(destination);
+            return Err(format!(
+                "复制校验失败：应为 {} 字节，实际写入 {} 字节",
+                meta.len(),
+                copied
+            ));
+        }
+        fs::remove_file(source).map_err(|error| format!("文件已复制但无法清理暂存内容：{error}"))
     }
 
-    if source_abs != target_abs {
-        if let Ok(entries) = fs::read_dir(&source) {
-            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for path in paths {
-                let Some(name) = path.file_name() else {
-                    continue;
-                };
-                if name.to_string_lossy().starts_with('.') {
-                    continue;
-                }
-                if path.is_file() {
-                    if !is_media(&path) || !fresh(&path, started_at) {
-                        continue;
-                    }
-                    let destination = unique_destination(&target, name);
-                    if move_entry(&path, &destination) {
-                        moved.push(destination);
-                    }
-                } else if path.is_dir() && newest_media(&path, started_at).is_some() {
-                    let destination = unique_destination(&target, name);
-                    if move_entry(&path, &destination) {
-                        moved.push(destination);
-                    }
-                }
-            }
+    if source_abs == target_abs {
+        return Ok((
+            newest_media(&target, started_at)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            target.to_string_lossy().into_owned(),
+        ));
+    }
+
+    let entries = fs::read_dir(&source)
+        .map_err(|error| format!("无法读取暂存目录 {}：{error}", source.display()))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("读取暂存目录条目失败：{error}"))?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    for path in paths {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if name.to_string_lossy().starts_with('.') {
+            continue;
         }
+        // 暂存目录由单个任务独占：除隐藏文件外，成功下载产生的媒体、弹幕、封面、字幕
+        // 等顶层产物都要一并归集，不能只按媒体扩展名筛选后删掉其他内容。
+        let should_move = if path.is_file() {
+            fresh(&path, started_at)
+        } else {
+            path.is_dir() && newest_media(&path, started_at).is_some()
+        };
+        if !should_move {
+            continue;
+        }
+        let destination = unique_destination(&target, name);
+        if let Err(error) = move_entry(&path, &destination) {
+            return Err(format!(
+                "归集 {} 失败：{error}。尚未归集的下载文件保留在 {}",
+                name.to_string_lossy(),
+                source.display()
+            ));
+        }
+        moved.push(destination);
     }
 
     let mut final_file: Option<PathBuf> = None;
     for destination in &moved {
-        if destination.is_file() {
+        if destination.is_file() && is_media(destination) {
             final_file = Some(destination.clone());
             break;
         }
@@ -1039,15 +1066,12 @@ pub fn collect_outputs(
             break;
         }
     }
-    if final_file.is_none() {
-        final_file = newest_media(&target, started_at);
-    }
-    (
+    Ok((
         final_file
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
         target.to_string_lossy().into_owned(),
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -1213,5 +1237,88 @@ mod tests {
         );
         assert!(GITHUB_MIRRORS.len() >= 5);
         assert_eq!(github_mirror("missing").id, "gh-proxy");
+    }
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new(name: &str) -> Self {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join(".test-tmp")
+                .join(format!("{name}-{}-{nonce}", std::process::id()));
+            fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn collect_outputs_moves_media_and_sidecars_without_overwriting() {
+        let root = TestDirectory::new("collect-success");
+        let source = root.0.join("staging");
+        let target = root.0.join("output");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(source.join("clip.mp4"), b"new video").unwrap();
+        fs::write(source.join("clip.danmaku.xml"), b"<i/>").unwrap();
+        fs::write(target.join("clip.mp4"), b"existing video").unwrap();
+        let cfg = Config {
+            work_dir: source.to_string_lossy().into_owned(),
+            output_dir: target.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+
+        let (file, directory) =
+            collect_outputs(&cfg, &root.0, chrono::Local::now()).expect("collection should work");
+        let file = PathBuf::from(file);
+        assert_eq!(file.parent(), Some(target.as_path()));
+        assert!(
+            file.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("clip (")
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"new video");
+        assert_eq!(
+            fs::read(target.join("clip.mp4")).unwrap(),
+            b"existing video"
+        );
+        assert_eq!(fs::read(target.join("clip.danmaku.xml")).unwrap(), b"<i/>");
+        assert!(!source.join("clip.mp4").exists());
+        assert!(!source.join("clip.danmaku.xml").exists());
+        assert_eq!(PathBuf::from(directory), target);
+    }
+
+    #[test]
+    fn collect_outputs_reports_failure_and_leaves_staging_intact() {
+        let root = TestDirectory::new("collect-failure");
+        let source = root.0.join("staging");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("episode.m4s"), b"downloaded bytes").unwrap();
+        let blocker = root.0.join("not-a-directory");
+        fs::write(&blocker, b"file").unwrap();
+        let cfg = Config {
+            work_dir: source.to_string_lossy().into_owned(),
+            output_dir: blocker.join("nested").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+
+        let error = collect_outputs(&cfg, &root.0, chrono::Local::now())
+            .expect_err("an unusable target must be reported");
+        assert!(error.contains("无法创建归集目录"), "{error}");
+        assert_eq!(
+            fs::read(source.join("episode.m4s")).unwrap(),
+            b"downloaded bytes"
+        );
     }
 }

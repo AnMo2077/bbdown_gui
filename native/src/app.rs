@@ -304,10 +304,47 @@ fn winui_ease(time: f32) -> f32 {
     cubic_bezier(0.1, 0.9, 0.2, 1.0, time)
 }
 
-fn winui_motion(duration_ms: u64) -> Animation {
-    Animation::new(Duration::from_millis(duration_ms))
-        .with_easing(winui_ease)
+/// Argus 的页面 / 导航进入曲线：cubic-bezier(0.33, 1, 0.68, 1)。
+fn winui_ease_enter(time: f32) -> f32 {
+    cubic_bezier(0.33, 1.0, 0.68, 1.0, time)
+}
+
+/// Argus 的控件移动 / 指示器滑动曲线：cubic-bezier(0.33, 0, 0.1, 1)。
+fn winui_ease_move(time: f32) -> f32 {
+    cubic_bezier(0.33, 0.0, 0.1, 1.0, time)
+}
+
+static WINUI_REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+
+fn winui_animation(duration_ms: u64, easing: fn(f32) -> f32) -> Animation {
+    let duration = if WINUI_REDUCE_MOTION.load(Ordering::Relaxed) {
+        0
+    } else {
+        duration_ms
+    };
+    Animation::new(Duration::from_millis(duration))
+        .with_easing(easing)
         .with_max_fps(MOTION_TARGET_FPS)
+}
+
+fn winui_color_motion() -> Animation {
+    winui_animation(250, winui_ease_out)
+}
+
+fn winui_page_motion() -> Animation {
+    winui_animation(250, winui_ease_enter)
+}
+
+fn winui_move_motion() -> Animation {
+    winui_animation(250, winui_ease_move)
+}
+
+fn winui_popup_motion() -> Animation {
+    winui_animation(167, winui_ease_out)
+}
+
+fn winui_ease_out(time: f32) -> f32 {
+    winui_ease(time)
 }
 
 #[derive(Clone, Copy)]
@@ -566,6 +603,27 @@ struct UpdateStatus {
     forced: bool,
 }
 
+#[derive(Default)]
+struct RequestSequence {
+    current: u64,
+}
+
+impl RequestSequence {
+    fn begin(&mut self) -> u64 {
+        self.current = self.current.wrapping_add(1);
+        self.current
+    }
+
+    /// 使所有在途请求失效，直到下一次 begin 分配新编号。
+    fn cancel(&mut self) {
+        self.current = self.current.wrapping_add(1);
+    }
+
+    fn is_current(&self, serial: u64) -> bool {
+        serial == self.current
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StartupState {
     Checking,
@@ -667,10 +725,12 @@ enum UiEvent {
         account: AccountInfo,
     },
     Remote {
+        serial: u64,
         result: Result<RemotePayload, String>,
         manual: bool,
     },
     MirrorTested {
+        serial: u64,
         results: Vec<bili::MirrorTestResult>,
         fetch_after: bool,
         confirm_before_fetch: bool,
@@ -700,6 +760,7 @@ pub struct AppView {
     download_tab: DownloadTab,
     download_nav: SubnavMotion,
     open_select: Option<SelectKind>,
+    select_popup_serial: u64,
     accent_select_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     log_select_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     update_channel_select_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -733,11 +794,14 @@ pub struct AppView {
     portable_ready: bool,
     remote: RemoteInfo,
     remote_loading: bool,
+    remote_requests: RequestSequence,
     remote_check_hint: String,
     mirror_tests: Vec<bili::MirrorTestResult>,
     mirror_testing: bool,
+    mirror_test_requests: RequestSequence,
     mirror_confirm_pending: bool,
     update_dialog: Option<UpdateDialogKind>,
+    update_dialog_serial: u64,
     forced_update_shown: bool,
     optional_update_shown: bool,
     mock_update: Option<Result<RemoteInfo, String>>,
@@ -1036,6 +1100,7 @@ impl AppView {
             download_tab: initial_download_tab,
             download_nav: SubnavMotion::new(initial_download_tab.index()),
             open_select: None,
+            select_popup_serial: 0,
             accent_select_bounds: Rc::new(RefCell::new(None)),
             log_select_bounds: Rc::new(RefCell::new(None)),
             update_channel_select_bounds: Rc::new(RefCell::new(None)),
@@ -1067,11 +1132,14 @@ impl AppView {
             portable_ready: !crate::portable::requires_extraction(),
             remote: RemoteInfo::default(),
             remote_loading: false,
+            remote_requests: RequestSequence::default(),
             remote_check_hint: String::new(),
             mirror_tests: Vec::new(),
             mirror_testing: false,
+            mirror_test_requests: RequestSequence::default(),
             mirror_confirm_pending: false,
             update_dialog: None,
+            update_dialog_serial: 0,
             forced_update_shown: false,
             optional_update_shown: false,
             mock_update: mock_update_from_args(),
@@ -1202,11 +1270,13 @@ impl AppView {
         self.mirror_testing = true;
         self.mirror_confirm_pending = false;
         self.mirror_tests.clear();
+        let serial = self.mirror_test_requests.begin();
         self.status_message = "正在测速 GitHub 国内镜像…".into();
         let tx = self.tx.clone();
         thread::spawn(move || {
             let results = bili::test_mirrors();
             let _ = tx.send(UiEvent::MirrorTested {
+                serial,
                 results,
                 fetch_after,
                 confirm_before_fetch,
@@ -1470,14 +1540,22 @@ impl AppView {
                         self.account = account;
                     }
                 }
-                UiEvent::Remote { result, manual } => {
-                    self.handle_remote_result(result, manual, cx);
+                UiEvent::Remote {
+                    serial,
+                    result,
+                    manual,
+                } => {
+                    self.handle_remote_result(serial, result, manual, cx);
                 }
                 UiEvent::MirrorTested {
+                    serial,
                     results,
                     fetch_after,
                     confirm_before_fetch,
                 } => {
+                    if !self.mirror_test_requests.is_current(serial) {
+                        continue;
+                    }
                     self.mirror_testing = false;
                     self.mirror_tests = results;
                     let best = self
@@ -1585,10 +1663,14 @@ impl AppView {
 
     fn handle_remote_result(
         &mut self,
+        serial: u64,
         result: Result<RemotePayload, String>,
         manual: bool,
         cx: &mut Context<Self>,
     ) {
+        if !self.remote_requests.is_current(serial) {
+            return;
+        }
         self.remote_loading = false;
         let startup_check = matches!(self.startup_state, StartupState::Checking);
         match result {
@@ -1610,6 +1692,7 @@ impl AppView {
                     &mut self.optional_update_shown,
                 );
                 if dialog.is_some() {
+                    self.update_dialog_serial = self.update_dialog_serial.wrapping_add(1);
                     self.update_dialog = dialog;
                     self.open_select = None;
                 } else if manual {
@@ -1649,10 +1732,11 @@ impl AppView {
     }
 
     fn fetch_remote_async(&mut self, manual: bool, cx: &mut Context<Self>) {
+        let serial = self.remote_requests.begin();
         if let Some(mock) = self.mock_update.clone() {
             match mock {
                 Err(error) => {
-                    self.handle_remote_result(Err(error), manual, cx);
+                    self.handle_remote_result(serial, Err(error), manual, cx);
                     return;
                 }
                 Ok(info) if should_load_update_links(&info, APP_VERSION) => {
@@ -1670,13 +1754,18 @@ impl AppView {
                             links,
                             links_error,
                         });
-                        let _ = tx.send(UiEvent::Remote { result, manual });
+                        let _ = tx.send(UiEvent::Remote {
+                            serial,
+                            result,
+                            manual,
+                        });
                     });
                     cx.notify();
                     return;
                 }
                 Ok(info) => {
                     self.handle_remote_result(
+                        serial,
                         Ok(RemotePayload {
                             info,
                             links: Vec::new(),
@@ -1709,7 +1798,11 @@ impl AppView {
                 }
                 Err(error) => Err(error),
             };
-            let _ = tx.send(UiEvent::Remote { result, manual });
+            let _ = tx.send(UiEvent::Remote {
+                serial,
+                result,
+                manual,
+            });
         });
         cx.notify();
     }
@@ -2375,6 +2468,8 @@ impl AppView {
         .into();
         let foreground: Hsla = accent_on_color(accent).into();
         Theme::update(cx, |theme| {
+            theme.radius = px(4.);
+            theme.radius_lg = px(8.);
             theme.primary = primary;
             theme.primary_hover = hover;
             theme.primary_active = active;
@@ -2451,6 +2546,11 @@ impl AppView {
         }
         self.config.update_channel = channel.id().to_string();
         let save_error = self.config.save(&self.home).err();
+        self.remote_requests.cancel();
+        self.remote_loading = false;
+        self.mirror_test_requests.cancel();
+        self.mirror_testing = false;
+        self.mirror_confirm_pending = false;
         self.remote = RemoteInfo::default();
         self.update_links.clear();
         self.update_links_error.clear();
@@ -2482,6 +2582,8 @@ impl AppView {
         }
         self.config.update_mirror = mirror.id.to_string();
         let save_error = self.config.save(&self.home).err();
+        self.remote_requests.cancel();
+        self.remote_loading = false;
         self.status_message = format!("已选择国内镜像：{}", mirror.label);
         if let Some(error) = save_error {
             self.status_message = error;
@@ -2546,8 +2648,13 @@ impl AppView {
 
     fn restart_startup_check(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
         self.config.update_channel = channel.id().to_string();
-        self.open_select = None;
         let save_error = self.config.save(&self.home).err();
+        self.remote_requests.cancel();
+        self.remote_loading = false;
+        self.mirror_test_requests.cancel();
+        self.mirror_testing = false;
+        self.mirror_confirm_pending = false;
+        self.open_select = None;
         self.remote = RemoteInfo::default();
         self.update_links.clear();
         self.update_links_error.clear();
@@ -2665,7 +2772,7 @@ impl AppView {
                             page.label(),
                             self.nav_serial
                         )),
-                        winui_motion(260),
+                        winui_color_motion(),
                         move |this, delta| this.text_color(mix_rgba(from_icon, to_icon, delta)),
                     )
                     .into_any_element()
@@ -2685,7 +2792,7 @@ impl AppView {
                             page.label(),
                             self.nav_serial
                         )),
-                        winui_motion(260),
+                        winui_color_motion(),
                         move |this, delta| this.text_color(mix_rgba(from_text, to_text, delta)),
                     )
                     .into_any_element()
@@ -2700,7 +2807,7 @@ impl AppView {
                     .items_center()
                     .gap(px(10.))
                     .px(px(14.))
-                    .rounded(px(9.))
+                    .rounded(px(4.))
                     .bg(theme.transparent)
                     .cursor_pointer()
                     .hover(move |style| {
@@ -2710,6 +2817,7 @@ impl AppView {
                             theme.hover
                         })
                     })
+                    .active(move |style| style.bg(theme.selected))
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate_to(page, cx)))
                     .child(icon)
                     .child(label)
@@ -2726,11 +2834,11 @@ impl AppView {
             .top(px(0.))
             .w_full()
             .h(px(NAV_ITEM_HEIGHT))
-            .rounded(px(9.))
+            .rounded(px(4.))
             .bg(theme.selected)
             .with_animation(
                 SharedString::from(format!("nav-selection-{}", self.nav_serial)),
-                winui_motion(300),
+                winui_move_motion(),
                 move |this, delta| {
                     let position = from + (to - from) * delta;
                     this.top(px(position * step))
@@ -2898,6 +3006,9 @@ impl AppView {
             SelectKind::UpdateChannel => self.config.update_channel().id(),
             SelectKind::QualityPriority => quality_priority_option(&self.config.dfn_priority),
         };
+        let option_count = options.len();
+        let menu_height =
+            8.0 + option_count as f32 * 32.0 + option_count.saturating_sub(1) as f32 * 2.0;
         let mut items: Vec<AnyElement> = Vec::new();
         for (value, label) in options {
             let selected = current == value;
@@ -2923,6 +3034,7 @@ impl AppView {
                             theme.hover
                         })
                     })
+                    .active(move |style| style.bg(theme.selected))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_select = None;
@@ -2955,7 +3067,7 @@ impl AppView {
             .w(px(226.))
             .p(px(4.))
             .gap(px(2.))
-            .rounded(px(6.))
+            .rounded(px(8.))
             .bg(theme.card)
             .border_1()
             .border_color(theme.stroke)
@@ -2972,6 +3084,11 @@ impl AppView {
                 cx.notify();
             }))
             .children(items)
+            .with_animation(
+                SharedString::from(format!("winui-select-open-{}", self.select_popup_serial)),
+                winui_popup_motion(),
+                move |this, delta| this.h(px(menu_height * delta)).overflow_hidden(),
+            )
             .into_any_element();
         Some(
             deferred(
@@ -3233,6 +3350,15 @@ impl AppView {
                 cx.notify();
             }));
         }
+        let panel = panel.with_animation(
+            SharedString::from(format!("update-dialog-enter-{}", self.update_dialog_serial)),
+            winui_animation(250, winui_ease_out),
+            |this, delta| {
+                this.opacity(0.4 + 0.6 * delta)
+                    .relative()
+                    .top(px((1.0 - delta) * 12.0))
+            },
+        );
         Some(mask.child(panel).into_any_element())
     }
 
@@ -3819,8 +3945,8 @@ impl AppView {
                     "download-tab-transition-{}",
                     self.download_nav.serial
                 )),
-                winui_motion(300),
-                |this, delta| this.opacity(delta).mt(px((1.0 - delta) * 14.0)),
+                winui_page_motion(),
+                |this, delta| this.relative().top(px((1.0 - delta) * 24.0)),
             );
         v_flex()
             .flex_1()
@@ -6102,6 +6228,14 @@ impl AppView {
                     .into_any_element()
             }
         };
+        let content = div().child(content).with_animation(
+            SharedString::from(format!(
+                "settings-section-transition-{}",
+                self.settings_nav.serial
+            )),
+            winui_page_motion(),
+            |this, delta| this.relative().top(px((1.0 - delta) * 24.0)),
+        );
         v_flex()
             .id("settings-scroll")
             .flex_1()
@@ -6595,6 +6729,7 @@ impl AppView {
                                 theme.hover
                             })
                         })
+                        .active(move |style| style.bg(theme.selected))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_update_mirror(&id, cx);
@@ -6693,9 +6828,7 @@ fn spinning_loader(color: Rgba, size: f32) -> AnyElement {
 }
 
 fn motion(duration_ms: u64) -> Animation {
-    Animation::new(Duration::from_millis(duration_ms))
-        .with_easing(ease_out_quint())
-        .with_max_fps(MOTION_TARGET_FPS)
+    winui_animation(duration_ms, winui_ease_out)
 }
 
 fn dot(color: Rgba) -> AnyElement {
@@ -6869,13 +7002,14 @@ where
         .id(SharedString::from(id.to_string()))
         .px(px(9.))
         .py(px(5.))
-        .rounded(px(6.))
+        .rounded(px(4.))
         .border_1()
         .border_color(border)
         .bg(bg)
         .opacity(if disabled { 0.5 } else { 1.0 })
         .cursor_pointer()
         .hover(move |style| style.bg(if active { bg } else { theme.hover }))
+        .active(move |style| style.bg(if active { bg } else { theme.selected }))
         .on_click(cx.listener(move |this, _, _, cx| {
             if !disabled {
                 on_click(this, cx);
@@ -6896,11 +7030,11 @@ fn secondary_selection(id_prefix: &str, motion: &SubnavMotion, theme: Palette) -
         .top(px(0.))
         .w_full()
         .h(px(item_height))
-        .rounded(px(7.))
+        .rounded(px(4.))
         .bg(theme.selected)
         .with_animation(
             SharedString::from(format!("{id_prefix}-selection-{}", motion.serial)),
-            winui_motion(300),
+            winui_move_motion(),
             move |this, delta| {
                 let position = from + (to - from) * delta;
                 this.top(px(position * step))
@@ -6941,7 +7075,7 @@ where
             .font_weight(FontWeight::MEDIUM)
             .with_animation(
                 SharedString::from(format!("{id_prefix}-color-{id}-{serial}")),
-                winui_motion(260),
+                winui_color_motion(),
                 move |this, delta| this.text_color(mix_rgba(from_color, to_color, delta)),
             )
             .into_any_element()
@@ -6954,7 +7088,7 @@ where
         .h(px(SECONDARY_ITEM_HEIGHT))
         .items_center()
         .px(px(14.))
-        .rounded(px(7.))
+        .rounded(px(4.))
         .bg(theme.transparent)
         .cursor_pointer()
         .hover(move |style| {
@@ -6964,6 +7098,7 @@ where
                 theme.hover
             })
         })
+        .active(move |style| style.bg(theme.selected))
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
         .child(label_element)
         .into_any_element()
@@ -7116,6 +7251,7 @@ where
         .bg(bg)
         .cursor_pointer()
         .hover(move |style| style.bg(if selected { bg } else { theme.hover }))
+        .active(move |style| style.bg(theme.selected))
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
         .child(
             div()
@@ -7173,6 +7309,7 @@ where
         .justify_center()
         .cursor_pointer()
         .hover(move |style| style.bg(theme.hover))
+        .active(move |style| style.bg(theme.selected))
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
         .child(
             div()
@@ -7251,15 +7388,16 @@ fn winui_select_trigger(
         .bg(theme.input)
         .cursor_pointer()
         .hover(move |style| style.bg(theme.card_alt))
+        .active(move |style| style.bg(theme.selected))
         .on_prepaint(move |bounds, _, _| {
             *slot.borrow_mut() = Some(bounds);
         })
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.open_select = if this.open_select == Some(kind) {
-                None
-            } else {
-                Some(kind)
-            };
+            let opening = this.open_select != Some(kind);
+            this.open_select = if opening { Some(kind) } else { None };
+            if opening {
+                this.select_popup_serial = this.select_popup_serial.wrapping_add(1);
+            }
             cx.notify();
         }))
         .child(txt(label.to_string(), 12.5, theme.ink, FontWeight::NORMAL))
@@ -7305,7 +7443,7 @@ fn animated_progress_bar(
         .overflow_hidden()
         .child(div().h_full().rounded_full().bg(color).with_animation(
             id,
-            motion(170),
+            motion(250),
             move |this, delta| this.w(relative(from + (to - from) * delta)),
         ))
         .into_any_element()
@@ -7336,7 +7474,7 @@ fn metric_card(
         .font_weight(FontWeight::BOLD)
         .text_color(theme.ink)
         .child(value)
-        .with_animation(value_id, motion(150), |this, delta| {
+        .with_animation(value_id, motion(167), |this, delta| {
             this.opacity(0.35 + 0.65 * delta)
                 .mt(px((1.0 - delta) * 4.0))
         });
@@ -7427,6 +7565,7 @@ fn render_qr(url: &str, _theme: Palette) -> AnyElement {
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        WINUI_REDUCE_MOTION.store(cx.reduce_motion(), Ordering::Relaxed);
         let theme = Palette::for_mode(self.dark, accent_color(&self.config, self.dark));
         if !matches!(self.startup_state, StartupState::Ready) {
             return self.render_startup_gate(theme, cx);
@@ -7448,8 +7587,8 @@ impl Render for AppView {
             .child(content)
             .with_animation(
                 SharedString::from(format!("page-transition-{}", self.nav_serial)),
-                winui_motion(300),
-                |this, delta| this.opacity(delta).mt(px((1.0 - delta) * 18.0)),
+                winui_page_motion(),
+                |this, delta| this.relative().top(px((1.0 - delta) * 24.0)),
             );
         let statusbar = self.render_statusbar(theme);
         let popup = self.render_select_popup(theme, cx);
@@ -7513,7 +7652,6 @@ impl Render for AppView {
             let toast = h_flex()
                 .absolute()
                 .right(px(22.))
-                .bottom(px(50.))
                 .max_w(px(520.))
                 .items_center()
                 .gap(px(9.))
@@ -7541,6 +7679,11 @@ impl Render for AppView {
                     .text_color(color),
                 )
                 .child(txt(message, 12., theme.ink, FontWeight::MEDIUM))
+                .with_animation(
+                    SharedString::from(format!("toast-enter-{}", self.toast_serial)),
+                    winui_animation(200, winui_ease_out),
+                    |this, delta| this.opacity(delta).bottom(px(50.0 + (1.0 - delta) * 8.0)),
+                )
                 .into_any_element();
             root = root.child(toast);
         }
@@ -7551,10 +7694,11 @@ impl Render for AppView {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCENT_PRESETS, DownloadTab, NAV_PAGES, Page, UpdateDialogKind, UpdateStatus, accent_color,
-        accent_hex, accent_on_color, closest_accent_preset, quality_priority_label,
-        quality_priority_option, queue_update_dialog, should_load_update_links, single_target,
-        update_status, winui_ease,
+        ACCENT_PRESETS, DownloadTab, NAV_PAGES, Page, RequestSequence, UpdateDialogKind,
+        UpdateStatus, accent_color, accent_hex, accent_on_color, closest_accent_preset,
+        quality_priority_label, quality_priority_option, queue_update_dialog,
+        should_load_update_links, single_target, update_status, winui_ease, winui_ease_enter,
+        winui_ease_move,
     };
     use crate::model::{Config, DEFAULT_DFN_PRIORITY, RemoteInfo};
 
@@ -7616,14 +7760,16 @@ mod tests {
 
     #[test]
     fn winui_easing_is_bounded_and_monotonic() {
-        assert!(winui_ease(0.0).abs() < 0.001);
-        assert!((winui_ease(1.0) - 1.0).abs() < 0.001);
-        let mut previous = 0.0;
-        for step in 0..=100 {
-            let value = winui_ease(step as f32 / 100.0);
-            assert!((0.0..=1.0).contains(&value));
-            assert!(value + 0.0001 >= previous);
-            previous = value;
+        for curve in [winui_ease, winui_ease_enter, winui_ease_move] {
+            assert!(curve(0.0).abs() < 0.001);
+            assert!((curve(1.0) - 1.0).abs() < 0.001);
+            let mut previous = 0.0;
+            for step in 0..=100 {
+                let value = curve(step as f32 / 100.0);
+                assert!((0.0..=1.0).contains(&value));
+                assert!(value + 0.0001 >= previous);
+                previous = value;
+            }
         }
     }
 
@@ -7742,5 +7888,26 @@ mod tests {
             queue_update_dialog(no_update, true, &mut forced_shown, &mut optional_shown),
             None
         );
+    }
+
+    #[test]
+    fn only_latest_update_request_or_mirror_test_can_publish_result() {
+        let mut requests = RequestSequence::default();
+        let first = requests.begin();
+        let second = requests.begin();
+        assert!(!requests.is_current(first));
+        assert!(requests.is_current(second));
+        requests.cancel();
+        assert!(!requests.is_current(second));
+        let after_cancel = requests.begin();
+        assert!(requests.is_current(after_cancel));
+
+        // 不同类别的在途请求各自编号，互不误伤。
+        let mut mirror_tests = RequestSequence::default();
+        let old_mirror = mirror_tests.begin();
+        let new_mirror = mirror_tests.begin();
+        assert!(!mirror_tests.is_current(old_mirror));
+        assert!(mirror_tests.is_current(new_mirror));
+        assert!(requests.is_current(after_cancel));
     }
 }

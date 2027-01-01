@@ -8,7 +8,7 @@
 
 - **原生桌面窗口**：GPUI Kit 1.2 / GPUI，D3D11 渲染，自定义标题栏与固定左侧导航栏；顶层菜单按旧版 Web UI 恢复为「首页 / 下载 / 登录 / 设置 / 关于」，指标卡不使用柱状“心率图”。
 - **单文件便携版**：`portable` 特性会把 BBDown、ffmpeg 及 DLL、aria2c、curl 追加到 exe 末尾的 overlay，不进入 Windows 启动时加载的镜像段；首次启动先显示准备界面并后台解压到 `%TEMP%\AnMokkk_Studio\BiliDownloader\portable\<版本>`，之后启动直接复用，只需映射小型主程序。所有设置保存到注册表 `HKCU\Software\AnMokkk_Studio\BiliDownloader`，默认下载到系统视频目录的 `BiliDownloaders`。
-- **WinUI 风格动效**：主导航与下载 / 设置二级菜单共用同一套动画：选中胶囊与强调条作为整体以 300ms FastOutSlowIn 曲线滑动，文字颜色 260ms 颜色交叉淡变，页面内容 300ms 向上淡入；指标数字与下载进度条平滑插值。
+- **WinUI 风格动效**：复用 Argus 的 Fluent 曲线与时长：控件过渡 167ms、导航/分段指示器 250ms `cubic-bezier(0.33, 0, 0.1, 1)`、页面/二级内容 250ms `cubic-bezier(0.33, 1, 0.68, 1)` 上滑进入，文字颜色 250ms 交叉淡变，下拉菜单 167ms 展开，Toast 与更新弹窗淡入上滑；同时遵循系统「减少动画」设置。
 - **内部动效帧时钟**：所有界面动效统一通过 `Animation::with_max_fps(180)` 调度，并关闭失焦时的 30fps 降频；由 VSync 按显示器刷新率呈现。该帧时钟只用于内部调度，不在标题栏、侧栏、状态栏或关于页显示。
 - **WinUI 风格主题设置**：浅色 / 深色 / 跟随系统主题预览卡片、12 个预设强调色（每种都有独立的明暗变体）、旧版 `#RRGGBB` 自定义强调色，以及读取 `HKCU\Software\Microsoft\Windows\DWM\AccentColor` 的「跟随 Windows」模式。
 - **强调色全局生效**：导航选中条、按钮、开关、输入光标 / 选区 / 焦点环、进度条与指标卡都会跟随主题色；主按钮前景色按相对亮度自动选择深色或白色文字。
@@ -18,8 +18,8 @@
 - **下载与队列**：「下载」页内通过二级菜单切换「单个下载 / 下载队列」，不再把队列拆成顶层菜单；单个下载页只接受一条链接，队列页支持批量粘贴 BV / av / ep / ss 号与 b23.tv 短链，以及批量入队、调整顺序、移除、继续下载。
 - **真实进度与日志**：读取 BBDown 的 stdout/stderr，解析百分比与进度条，显示当前进度、最新日志和错误摘要。最新日志固定单行高度、超长内容以省略号结束，面板内滚动而不会压缩裁切文字。
 - **全部分 P 修复保留**：每条任务都显式传入 `-p ALL`，避免 `ss` / 番剧只下载第 1 集。
-- **MP3 模式**：音频下载完成后调用 ffmpeg 转为 MP3，并清理原始音频文件；失败会写入任务消息。
-- **跨盘归集**：下载目录与完成后归集目录不同时，自动移动新媒体文件；跨盘符时回退为复制后删除。
+- **MP3 模式**：音频下载完成后调用 ffmpeg 转为 MP3，成功后再清理原始音频；转码失败时任务标记为失败并保留原始音频。停止下载也会中止正在运行的 ffmpeg。
+- **跨盘归集**：每个任务先在独立暂存目录完成下载，再归集本次产生的媒体、弹幕、封面、字幕等产物；跨盘符时回退为复制校验后删除。归集失败会标记任务失败并保留尚未归集的文件，仅确认写入成功后才清理暂存目录。
 - **扫码登录**：直接调用 B 站 passport 接口获取二维码，用 Rust 生成矢量二维码矩阵，轮询扫码状态并写入 `BBDown.data`。
 - **登录检测**：只调用 `x/web-interface/nav`，输出关键字段和判断结果；详细 JSON 可在登录页展开。
 - **昵称与会员**：显示昵称、UID、等级、凭证来源和会员标签；会员状态仅来自 nav 的 VIP 字段，**不根据清晰度推断**。
@@ -59,6 +59,10 @@
 GitHub Raw 不可用时的严格失败状态（不显示旧日志）：
 
 ![GitHub Raw 检测失败](../docs/screenshots/native/about-update-failed.png)
+
+关于页更新通道（仅保留 GitHub Raw 与 GitHub 国内镜像）：
+
+![关于页更新通道与动效控件](../docs/screenshots/native/about-motion.png)
 
 GitHub Raw 通过系统代理正常获取公告（2.4.3）：
 
@@ -102,10 +106,12 @@ GitHub Raw 通过系统代理正常获取公告（2.4.3）：
 
 ### 动效
 
-- 左侧导航模仿 WinUI NavigationView：选中胶囊（背景与左侧强调条）作为同一层在上一项与当前项之间滑动，不再让背景瞬移；滑动曲线为 `cubic-bezier(0.1, 0.9, 0.2, 1.0)`（FastOutSlowIn），时长 300ms。
-- 下载页「单个下载 / 下载队列」和设置页分类共用同一个 `secondary_nav_item` / `secondary_selection` 组件：选中胶囊 300ms 滑动，文字颜色 260ms 交叉淡变，二级内容 300ms 向上淡入。旧版「下载与队列拆成两个顶层菜单」的结构已移除。
-- 导航文字与图标在 260ms 内交叉淡变：进入项从次级文字 / 弱化图标过渡到主文字 / 强调色，离开项反向过渡；所有标签使用固定字重，避免选中时文字宽度跳动。
-- 页面切换改为 WinUI `EntranceNavigationTransitionInfo` 风格：内容 300ms 从下方 18px 向上淡入，不再水平位移；指标卡数字变化时短暂淡入并上移；下载进度条从上一进度平滑过渡到新进度。
+- 左侧导航模仿 WinUI NavigationView：选中胶囊（背景与左侧强调条）作为同一层在上一项与当前项之间滑动，曲线、时长与 Argus 导航指示器一致（250ms，`cubic-bezier(0.33, 0, 0.1, 1)`），不再让背景瞬移；导航项圆角与 Fluent 控件统一为 4px。
+- 下载页「单个下载 / 下载队列」和设置页分类共用同一个 `secondary_nav_item` / `secondary_selection` 组件：选中胶囊 250ms 滑动，文字颜色 250ms 交叉淡变，二级内容 250ms 上滑进入。旧版「下载与队列拆成两个顶层菜单」的结构已移除。
+- 导航文字与图标在 250ms 内交叉淡变：进入项从次级文字 / 弱化图标过渡到主文字 / 强调色，离开项反向过渡；所有标签使用固定字重，避免选中时文字宽度跳动。
+- 页面切换复用 Argus 的页面进入动画：内容 250ms 按 `cubic-bezier(0.33, 1, 0.68, 1)` 从下方 24px 上滑进入，不再依赖透明度；指标卡数字变化时短暂淡入并上移，下载进度条从上一进度平滑过渡到新进度。
+- 下拉菜单展开动画为 167ms `ease_out` 高度展开；Toast 200ms 淡入上滑；更新弹窗 250ms 淡入上滑。切换控件、选项、主题卡片与导航项均有 WinUI 风格的按压反馈。
+- 动效通过系统 `reduce_motion` 开关统一降级：开启「减少动画」后所有过渡立即完成，不执行位移或展开动画。
 - 动效内部通过 `MOTION_TARGET_FPS` 与 `with_max_fps(180)` 控制调度上限；同时 `inactive_frame_interval = None`，窗口失焦不自动降低刷新。这些数值不显示在界面上。
 - GPUI 在 Windows 上通过 DWM/VSync 呈现，实际帧率不会超过显示器刷新率；界面已移除 180fps 文案与 `Native`、`Rust · GPUI Kit` 标题栏标识。
 - 可用 `--frame-benchmark 5` 让窗口连续重绘 5 秒，结果只写入数据目录的 `frame_benchmark.json`，用于高刷新率显示器自查。
@@ -168,7 +174,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-binaries.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File native\build.ps1
 ```
 
-脚本会依次运行 30 个单元测试、便携版 Release 构建，再把根目录的 BBDown / ffmpeg / aria2c / curl 及 DLL 追加到 exe 末尾并写入资源尾标，输出 `native\dist\BiliDownloader-portable.exe`。请始终通过 `build.ps1` 生成便携版；直接 `cargo build --features portable` 只得到不含 overlay 的主程序，运行时会提示资源缺失。
+脚本会依次运行 36 个单元测试、便携版 Release 构建，再把根目录的 BBDown / ffmpeg / aria2c / curl 及 DLL 追加到 exe 末尾并写入资源尾标，输出 `native\dist\BiliDownloader-portable.exe`。请始终通过 `build.ps1` 生成便携版；直接 `cargo build --features portable` 只得到不含 overlay 的主程序，运行时会提示资源缺失。
 
 只跑测试：
 
@@ -250,7 +256,7 @@ native/
 
 ## 验证记录
 
-- `cargo +stable-gnu test --bin BiliDownloader`：30 / 30 通过。
+- `cargo +stable-gnu test --bin BiliDownloader`：36 / 36 通过。
 - 实机 GPUI 窗口验证：首页、下载（单个下载 / 下载队列）、登录（含已有 Cookie 的昵称 / UID / 大会员检测）、设置、关于均正常渲染。
 - 未登录状态二维码接口验证：成功获取并绘制二维码。
 - 端到端验证：隔离数据目录中通过原生界面队列下载 `BV1GJ411x7h7` 的 MP3，进度显示到 100%，ffmpeg 生成 5,206,582 字节 MP3，队列状态 / 标题 / 输出路径正确。
@@ -265,6 +271,7 @@ native/
 - 帧率自检仍通过 `--frame-benchmark 5` 写入数据文件（当前显示器约 179.58 fps），仅用于内部核对，界面不显示帧率或技术栈标识。
 - 外观实测：WinUI 风格主题卡片、12 色色板、强调色来源下拉框和 WinUI 弹层均已实机渲染；手动绿色 `#00CC6A` 与「跟随 Windows」系统强调色都能正确应用到按钮、导航与开关。
 - 动效实测：`--motion-tour` 与 `--subnav-tour` 自动轮播并以约 120ms 间隔连续截帧；主导航、下载二级菜单与设置二级菜单的选中胶囊均连续移动，没有选中背景瞬移，文字颜色平滑交叉。
+- Argus 动效对齐实测：复用其 Fluent 曲线与 167ms / 250ms 时长后，帧率自检 178.5 fps，设置页二级菜单轮播 179.64 fps；关于页下拉只显示 GitHub Raw 与 GitHub 国内镜像，控件圆角与导航按压反馈符合新的 WinUI 风格。
 - 清晰度下拉实测：设置页下拉默认选中「自动（最高清晰度）」，并列出 8K 超高清到 360P 流畅的完整档位；选择 4K / 8K 后注册表 `dfn_priority` 写入对应值，点击「保存设置」后仍保持该值；重新选择「自动」后 `dfn_priority` 写回空字符串，下载时回退到从高到低的清晰度优先级列表。
 - 最近记录实测：单个下载页预置 3 条记录时显示「清除」按钮；点击后列表变为「暂无下载记录」、计数归零、按钮禁用，`download_history.json` 写回 `[]`。
 - 单个下载输入实测：批量粘贴徽标与「每行一个」提示已移除，输入框为单行；单元测试验证多目标文本只保留第一个，下载队列页的批量粘贴保持不变。

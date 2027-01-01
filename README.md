@@ -35,7 +35,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native\build.ps1 -TestOnly
 ```
 
 - 便携版：`native/dist/BiliDownloader-portable.exe`（内嵌 BBDown、ffmpeg 及其 DLL、aria2c、curl）
-- 单元测试：30 项
+- 单元测试：36 项
 - Release 由 GitHub Actions 自动构建，流程见 [.github/workflows/build.yml](.github/workflows/build.yml)。
 
 ### 发布
