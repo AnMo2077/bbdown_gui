@@ -10,9 +10,10 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use crate::model::{
-    Config, QueueItem, QueueStatus, TaskResult, build_args, collect_outputs, parse_progress,
+    Config, MediaMode, QueueItem, QueueStatus, TaskResult, build_args, collect_outputs,
+    parse_progress,
 };
-use crate::util::{decode_bytes, ensure_temp_dir, mask_secrets, open_dir};
+use crate::util::{decode_bytes, ensure_temp_dir, mask_secrets, open_dir, unique_destination};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -248,9 +249,17 @@ fn convert_audio_files(
         return AudioConversion::Stopped;
     }
     let root = cfg.work_dir(home);
-    let files = audio_files(&root, started_at);
+    let mut files = audio_files(&root, started_at);
     if files.is_empty() {
         return AudioConversion::MissingAudio;
+    }
+    files.retain(|path| {
+        !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+    });
+    if files.is_empty() {
+        return AudioConversion::AlreadyMp3;
     }
     let ffmpeg = cfg.ffmpeg_path(home);
     if !ffmpeg.is_file() {
@@ -258,20 +267,13 @@ fn convert_audio_files(
         return AudioConversion::Failed;
     }
     let mut success = true;
-    let mut attempted = false;
     for source in files {
         if control.is_stopped() {
             return AudioConversion::Stopped;
         }
-        if source
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
-        {
-            continue;
-        }
-        attempted = true;
-        let destination = source.with_extension("mp3");
+        let requested = source.with_extension("mp3");
+        let destination =
+            unique_destination(requested.parent().unwrap(), requested.file_name().unwrap());
         on_log(format!(
             "转换 MP3: {}",
             source
@@ -280,7 +282,7 @@ fn convert_audio_files(
                 .unwrap_or_default()
         ));
         let child = Command::new(&ffmpeg)
-            .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+            .args(["-n", "-hide_banner", "-loglevel", "error", "-i"])
             .arg(&source)
             .args(["-vn", "-codec:a", "libmp3lame", "-q:a", "2"])
             .arg(&destination)
@@ -332,12 +334,10 @@ fn convert_audio_files(
             success = false;
         }
     }
-    if !success {
-        AudioConversion::Failed
-    } else if attempted {
+    if success {
         AudioConversion::Converted
     } else {
-        AudioConversion::AlreadyMp3
+        AudioConversion::Failed
     }
 }
 
@@ -353,7 +353,7 @@ fn finalize_successful_download(
     let mut message = "下载完成".to_string();
     let mut conversion_failure: Option<&'static str> = None;
     let mut original_audio_preserved = false;
-    if item.audio_mp3 {
+    if item.media_mode(cfg) == MediaMode::Mp3 {
         match convert_audio_files(home, cfg, started_at, control, on_log) {
             AudioConversion::Converted => message = "下载完成 · MP3 转换完成".into(),
             AudioConversion::AlreadyMp3 => message = "下载完成 · 音频已是 MP3 格式".into(),
@@ -661,6 +661,56 @@ mod tests {
                 .into_owned(),
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn existing_mp3_needs_no_encoder() {
+        let root = TestDirectory::new("already-mp3");
+        let cfg = staged_config(&root);
+        fs::write(cfg.work_dir(&root.0).join("sound.MP3"), b"original").unwrap();
+        assert_eq!(
+            convert_audio_files(
+                &root.0,
+                &cfg,
+                chrono::Local::now(),
+                &ProcessControl::new(),
+                &|_| {}
+            ),
+            AudioConversion::AlreadyMp3
+        );
+    }
+
+    #[test]
+    fn mp3_conversion_keeps_existing_track_with_same_stem() {
+        let root = TestDirectory::new("mp3-collision");
+        let mut cfg = staged_config(&root);
+        let ffmpeg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ffmpeg.exe");
+        cfg.ffmpeg_path = ffmpeg.to_string_lossy().into_owned();
+        let staging = cfg.work_dir(&root.0);
+        fs::write(staging.join("音轨.mp3"), b"existing").unwrap();
+        let status = Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "anullsrc", "-t", "0.1"])
+            .arg(staging.join("音轨.wav"))
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut item = QueueItem::new(1, "BV1test".into());
+        item.audio_mp3 = true;
+        let result = finalize_successful_download(
+            &root.0,
+            &cfg,
+            &item,
+            &ProcessControl::new(),
+            chrono::Local::now(),
+            &|_| {},
+        );
+        assert_eq!(result.status, QueueStatus::Success, "{}", result.message);
+        let output = cfg.output_dir(&root.0);
+        assert_eq!(fs::metadata(output.join("音轨.mp3")).unwrap().len(), 8);
+        assert_eq!(fs::read(output.join("音轨.mp3")).unwrap(), b"existing");
+        assert!(fs::metadata(output.join("音轨 (2).mp3")).unwrap().len() > 0);
+        assert!(!output.join("音轨.wav").exists());
     }
 
     #[test]

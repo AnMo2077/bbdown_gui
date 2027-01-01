@@ -1,6 +1,6 @@
-prog_ver=2.4.4
+prog_ver=2.4.5
 ad=沃甘霖酿
-log=2.4.4 更新日志:\n1. 新增多个 GitHub 国内镜像并将国内镜像设为默认更新通道\n2. 首次启动自动测速并选择最快镜像；关于页展示测速结果，可重新测速并手动切换\n3. 更新渠道 JSON 同样走所选镜像，支持 gh-proxy、ghproxy、gh.ddlc、ghfile、jsDelivr 等\n4. 修复应用内请求未走系统代理导致 GitHub Raw 连接失败\n5. 下载显式传入登录 Cookie，支持 4K / 1080P 与 CDN 403 自动重试；日志裁切、内置下载器与便携启动优化保留
+log=2.4.5 更新日志:\n1. 主题切换按钮移至标题栏右上角，新增从按钮扩散到整个窗口的圆形过渡动画；移除侧栏左下角旧按钮\n2. 新增可折叠侧栏、WinUI 风格动效，动画帧率可自动跟随显示器刷新率或固定上限，并适配减少动画\n3. 移除时效性较差的 jsDelivr 更新镜像；失效的旧镜像配置会自动重新测速并等待确认，空白或错误页面不再被误判为最新版本\n4. 修复全局「仅视频 / 仅音频」与任务 MP3 设置冲突、同名 MP3 转换覆盖已有文件等问题，输出重名自动递增不再受次数上限影响\n5. 更新下载控件与设置界面样式，修复测速结果渲染崩溃及侧栏底部导航、选中态与页面布局问题
 url=https://github.com/AnMo2077/bbdown_gui/releases/latest
 updatejsonurl=https://raw.githubusercontent.com/AnMo2077/bbdown_gui/main/update-links.json
 update=y

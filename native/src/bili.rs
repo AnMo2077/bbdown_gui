@@ -492,7 +492,20 @@ fn fetch_remote_at(url: &str) -> Result<RemoteInfo, String> {
     }
     let bytes = response.bytes().map_err(|e| format!("读取公告失败：{e}"))?;
     let text = decode_bytes(&bytes);
-    Ok(parse_remote(&text))
+    parse_manifest(&text)
+}
+
+// 测速和正式检查应当对同一份清单给出一致的判断，不能把 200 错误页当作最新版本。
+fn parse_manifest(text: &str) -> Result<RemoteInfo, String> {
+    let info = parse_remote(text);
+    if !info
+        .prog_ver
+        .trim_start_matches(['v', 'V'])
+        .starts_with(|c: char| c.is_ascii_digit())
+    {
+        return Err("更新清单内容无效，请重试或切换更新通道".into());
+    }
+    Ok(info)
 }
 
 pub fn fetch_remote(channel: UpdateChannel, mirror_id: &str) -> Result<RemoteInfo, String> {
@@ -520,13 +533,13 @@ pub fn test_mirrors() -> Vec<MirrorTestResult> {
                 match probe_mirror(&url) {
                     Ok(()) => MirrorTestResult {
                         id: mirror.id.into(),
-                        label: mirror.label.into(),
+                        label: mirror.host.into(),
                         latency_ms: Some(started.elapsed().as_millis() as u64),
                         error: String::new(),
                     },
                     Err(error) => MirrorTestResult {
                         id: mirror.id.into(),
-                        label: mirror.label.into(),
+                        label: mirror.host.into(),
                         latency_ms: None,
                         error,
                     },
@@ -567,11 +580,7 @@ fn probe_mirror(url: &str) -> Result<(), String> {
         return Err(format!("HTTP {}", response.status()));
     }
     let bytes = response.bytes().map_err(|e| format!("读取失败：{e}"))?;
-    let info = parse_remote(&decode_bytes(&bytes));
-    if info.prog_ver.trim().is_empty() {
-        return Err("清单内容无效".into());
-    }
-    Ok(())
+    parse_manifest(&decode_bytes(&bytes)).map(|_| ())
 }
 
 pub fn fetch_update_links(url: &str) -> Result<Vec<UpdateLink>, String> {
@@ -602,6 +611,24 @@ pub fn fetch_update_links(url: &str) -> Result<Vec<UpdateLink>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_checks_reject_empty_responses_and_html_error_pages() {
+        for text in [
+            "",
+            "<html>Bad gateway</html>",
+            "prog_ver=\nupdate=y",
+            "prog_ver=unknown",
+        ] {
+            assert!(parse_manifest(text).is_err());
+        }
+        assert_eq!(
+            parse_manifest("prog_ver=v2.4.5\r\nupdate=y")
+                .unwrap()
+                .prog_ver,
+            "v2.4.5"
+        );
+    }
 
     #[test]
     fn membership_comes_only_from_nav_vip_fields() {

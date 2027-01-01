@@ -8,7 +8,7 @@ use crate::util::{now_string, unique_destination};
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
-pub const APP_VERSION: &str = "2.4.4";
+pub const APP_VERSION: &str = "2.4.5";
 pub const DEFAULT_DFN_PRIORITY: &str = "8K 超高清,杜比视界,HDR 真彩,4K 超清,1080P 高帧率,1080P 高码率,1080P 高清,720P 高清,480P 清晰,360P 流畅";
 pub const SUPPORT_URL: &str = "https://api2.nzs233.xyz/eat/";
 pub const PROJECT_URL: &str = "https://github.com/AnMo2077/bbdown_gui";
@@ -18,58 +18,52 @@ pub const REGISTRY_KEY: &str = r"Software\AnMokkk_Studio\BiliDownloader";
 const REGISTRY_VALUE: &str = "Config";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MirrorKind {
-    Prefix(&'static str),
-    JsDelivr,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GithubMirror {
     pub id: &'static str,
-    pub label: &'static str,
-    pub kind: MirrorKind,
+    pub host: &'static str,
 }
 
 pub const GITHUB_MIRRORS: &[GithubMirror] = &[
     GithubMirror {
         id: "gh-proxy",
-        label: "gh-proxy.com",
-        kind: MirrorKind::Prefix("https://gh-proxy.com/"),
+        host: "gh-proxy.com",
     },
     GithubMirror {
         id: "ghproxy-net",
-        label: "ghproxy.net",
-        kind: MirrorKind::Prefix("https://ghproxy.net/"),
+        host: "ghproxy.net",
     },
     GithubMirror {
         id: "gh-ddlc",
-        label: "gh.ddlc.top",
-        kind: MirrorKind::Prefix("https://gh.ddlc.top/"),
+        host: "gh.ddlc.top",
     },
     GithubMirror {
         id: "ghfile",
-        label: "ghfile.geekertao.top",
-        kind: MirrorKind::Prefix("https://ghfile.geekertao.top/"),
-    },
-    GithubMirror {
-        id: "jsdelivr",
-        label: "jsDelivr CDN",
-        kind: MirrorKind::JsDelivr,
+        host: "ghfile.geekertao.top",
     },
     GithubMirror {
         id: "ghfast",
-        label: "ghfast.top",
-        kind: MirrorKind::Prefix("https://ghfast.top/"),
+        host: "ghfast.top",
     },
 ];
 
-pub fn github_mirror(id: &str) -> GithubMirror {
+fn find_github_mirror(id: &str) -> Option<GithubMirror> {
     let id = id.trim();
     GITHUB_MIRRORS
         .iter()
         .copied()
         .find(|mirror| mirror.id == id)
-        .unwrap_or(GITHUB_MIRRORS[0])
+}
+
+pub fn github_mirror(id: &str) -> GithubMirror {
+    find_github_mirror(id).unwrap_or(GITHUB_MIRRORS[0])
+}
+
+fn deserialize_update_mirror<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let id = String::deserialize(d)?;
+    // 已下线的镜像按未选择处理，让启动流程重新测速并等待用户确认。
+    Ok(find_github_mirror(&id)
+        .map(|mirror| mirror.id.to_owned())
+        .unwrap_or_default())
 }
 
 impl GithubMirror {
@@ -78,23 +72,7 @@ impl GithubMirror {
     }
 
     pub fn url_for(self, raw_url: &str) -> String {
-        let raw_url = raw_url.trim();
-        match self.kind {
-            MirrorKind::Prefix(prefix) => format!("{prefix}{raw_url}"),
-            MirrorKind::JsDelivr => raw_url
-                .strip_prefix("https://raw.githubusercontent.com/")
-                .and_then(|rest| {
-                    let mut parts = rest.splitn(4, '/');
-                    let owner = parts.next()?;
-                    let repo = parts.next()?;
-                    let branch = parts.next()?;
-                    let path = parts.next()?;
-                    Some(format!(
-                        "https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}"
-                    ))
-                })
-                .unwrap_or_else(|| raw_url.to_string()),
-        }
+        format!("https://{}/{}", self.host, raw_url.trim())
     }
 }
 
@@ -211,7 +189,8 @@ pub struct Config {
     pub check_video_url: String,
     /// 更新检测使用的唯一通道。
     pub update_channel: String,
-    /// GitHub 国内镜像通道选用的镜像源 id；为空时会在启动时自动测速选择。
+    /// GitHub 国内镜像通道选用的镜像源 id；为空时启动测速并等待确认。
+    #[serde(deserialize_with = "deserialize_update_mirror")]
     pub update_mirror: String,
     /// 保留旧 Web UI 或未来版本写入的未知字段，避免原生版保存时丢失。
     #[serde(flatten)]
@@ -413,7 +392,30 @@ pub struct QueueItem {
     pub output_dir: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaMode {
+    VideoAndAudio,
+    VideoOnly,
+    AudioOnly,
+    Mp3,
+}
+
 impl QueueItem {
+    // 旧配置可能同时打开两个全局开关；统一按仅视频处理。
+    pub fn media_mode(&self, cfg: &Config) -> MediaMode {
+        if cfg.video_only {
+            MediaMode::VideoOnly
+        } else if self.audio_mp3 {
+            MediaMode::Mp3
+        } else if cfg.audio_only {
+            MediaMode::AudioOnly
+        } else if self.video_only {
+            MediaMode::VideoOnly
+        } else {
+            MediaMode::VideoAndAudio
+        }
+    }
+
     pub fn new(id: u64, url: String) -> Self {
         Self {
             id,
@@ -432,22 +434,25 @@ impl QueueItem {
         }
     }
 
-    pub fn summary(&self) -> String {
+    pub fn summary(&self, cfg: &Config) -> String {
         let mut parts = Vec::new();
         parts.push(if self.page.trim().is_empty() {
             "ALL".to_string()
         } else {
             self.page.trim().to_string()
         });
-        if self.audio_mp3 {
+        let mode = self.media_mode(cfg);
+        if mode == MediaMode::Mp3 {
             parts.push("MP3".into());
+        } else if mode == MediaMode::AudioOnly {
+            parts.push("仅音频".into());
         } else {
             parts.push(if self.quality.trim().is_empty() {
                 "跟随全局清晰度".into()
             } else {
                 self.quality.trim().to_string()
             });
-            if self.video_only {
+            if mode == MediaMode::VideoOnly {
                 parts.push("仅视频".into());
             }
         }
@@ -575,7 +580,10 @@ pub fn build_args(cfg: &Config, item: &QueueItem, home: &Path) -> Vec<String> {
     } else {
         DEFAULT_DFN_PRIORITY
     };
-    if !item.audio_mp3 && !quality.is_empty() {
+    let mode = item.media_mode(cfg);
+    let audio_mp3 = mode == MediaMode::Mp3;
+    let audio_only = audio_mp3 || mode == MediaMode::AudioOnly;
+    if !audio_only && !quality.is_empty() {
         args.extend(["-q".into(), quality.into()]);
     }
 
@@ -608,11 +616,10 @@ pub fn build_args(cfg: &Config, item: &QueueItem, home: &Path) -> Vec<String> {
     if cfg.multi_thread {
         args.push("--multi-thread".into());
     }
-    if item.video_only || cfg.video_only {
+    if mode == MediaMode::VideoOnly {
         args.push("--video-only".into());
     }
-    let audio_mp3 = item.audio_mp3;
-    if audio_mp3 || cfg.audio_only {
+    if audio_only {
         args.push("--audio-only".into());
     }
     if cfg.download_danmaku && !audio_mp3 {
@@ -1097,6 +1104,30 @@ mod tests {
     }
 
     #[test]
+    fn global_media_mode_overrides_conflicting_task_flags() {
+        let mut item = QueueItem::new(1, "BV1test".into());
+        item.video_only = true;
+        let audio = Config {
+            audio_only: true,
+            ..Config::default()
+        };
+        let args = build_args(&audio, &item, Path::new("C:/home"));
+        assert!(args.iter().any(|arg| arg == "--audio-only"));
+        assert!(!args.iter().any(|arg| arg == "--video-only" || arg == "-q"));
+
+        item.video_only = false;
+        item.audio_mp3 = true;
+        let video = Config {
+            video_only: true,
+            ..Config::default()
+        };
+        let args = build_args(&video, &item, Path::new("C:/home"));
+        assert!(args.iter().any(|arg| arg == "--video-only"));
+        assert!(!args.iter().any(|arg| arg == "--audio-only"));
+        assert!(args.iter().any(|arg| arg == "-q"));
+    }
+
+    #[test]
     fn quality_is_forwarded_for_video() {
         let cfg = Config::default();
         let mut item = QueueItem::new(1, "BV1xx".into());
@@ -1227,19 +1258,38 @@ mod tests {
             format!("https://gh-proxy.com/{REMOTE_DATA_URL_GITHUB_RAW}")
         );
         assert_eq!(
-            UpdateChannel::GithubMirror.mirror_url("jsdelivr", REMOTE_DATA_URL_GITHUB_RAW),
-            "https://cdn.jsdelivr.net/gh/AnMo2077/bbdown_gui@main/bilidown.txt"
-        );
-        assert_eq!(
-            UpdateChannel::GithubMirror.mirror_url("gh-proxy", REMOTE_DATA_URL_GITHUB_RAW),
-            format!("https://gh-proxy.com/{REMOTE_DATA_URL_GITHUB_RAW}")
+            UpdateChannel::GithubMirror.mirror_url(
+                "ghproxy-net",
+                "https://raw.githubusercontent.com/AnMo2077/bbdown_gui/main/update-links.json"
+            ),
+            "https://ghproxy.net/https://raw.githubusercontent.com/AnMo2077/bbdown_gui/main/update-links.json"
         );
         assert_eq!(
             UpdateChannel::GithubRaw.mirror_url("gh-proxy", REMOTE_DATA_URL_GITHUB_RAW),
             REMOTE_DATA_URL_GITHUB_RAW
         );
-        assert!(GITHUB_MIRRORS.len() >= 5);
         assert_eq!(github_mirror("missing").id, "gh-proxy");
+    }
+
+    #[test]
+    fn retired_mirrors_reset_selection_without_changing_channel_or_other_settings() {
+        for id in ["jsdelivr", "unknown", "  "] {
+            let cfg: Config = serde_json::from_value(json!({
+                "update_mirror": id, "theme_color": "green", "custom_setting": 42
+            }))
+            .unwrap();
+            assert_eq!(cfg.update_channel(), UpdateChannel::GithubMirror);
+            assert!(cfg.update_mirror.is_empty());
+            assert_eq!(cfg.theme_color, "green");
+            assert_eq!(cfg.extra["custom_setting"], 42);
+        }
+        let raw: Config =
+            serde_json::from_str(r#"{"update_channel":"github-raw","update_mirror":"jsdelivr"}"#)
+                .unwrap();
+        assert_eq!(raw.update_channel(), UpdateChannel::GithubRaw);
+        assert!(raw.update_mirror.is_empty());
+        let kept: Config = serde_json::from_str(r#"{"update_mirror":" ghproxy-net "}"#).unwrap();
+        assert_eq!(kept.update_mirror, "ghproxy-net");
     }
 
     struct TestDirectory(PathBuf);

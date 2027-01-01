@@ -63,13 +63,13 @@ pub fn unique_destination(folder: &Path, name: &std::ffi::OsStr) -> PathBuf {
                 .unwrap_or_default(),
         )
     };
-    for index in 2..1000 {
+    for index in 2_u64.. {
         let candidate = folder.join(format!("{stem} ({index}){ext}"));
         if !candidate.exists() {
             return candidate;
         }
     }
-    target
+    unreachable!()
 }
 
 pub fn system_uses_dark() -> bool {

@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -55,12 +56,15 @@ const SIDEBAR_WIDTH: f32 = 200.0;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 64.0;
 const NAV_ITEM_HEIGHT: f32 = 42.0;
 const NAV_GAP: f32 = 4.0;
+const NAV_TRANSITION_MS: u64 = 250;
 const SECONDARY_NAV_WIDTH: f32 = 168.0;
 const SECONDARY_ITEM_HEIGHT: f32 = 36.0;
 const SECONDARY_NAV_GAP: f32 = 2.0;
 const SECONDARY_TRACK_PADDING: f32 = 2.0;
 const PAGE_ENTER_MS: u64 = 250;
 const PAGE_ENTER_OFFSET: f32 = 24.0;
+const THEME_REVEAL_EXPAND_MS: u64 = 380;
+const THEME_REVEAL_FADE_MS: u64 = 180;
 const NAV_PAGES: [Page; 5] = [
     Page::Home,
     Page::Download,
@@ -344,11 +348,11 @@ fn winui_animation(duration_ms: u64, easing: fn(f32) -> f32) -> Animation {
 }
 
 fn winui_color_motion() -> Animation {
-    winui_animation(250, winui_ease_out)
+    winui_animation(NAV_TRANSITION_MS, winui_ease_out)
 }
 
 fn winui_move_motion() -> Animation {
-    winui_animation(250, winui_ease_move)
+    winui_animation(NAV_TRANSITION_MS, winui_ease_move)
 }
 
 fn winui_popup_motion() -> Animation {
@@ -357,6 +361,37 @@ fn winui_popup_motion() -> Animation {
 
 fn winui_ease_out(time: f32) -> f32 {
     winui_ease(time)
+}
+
+fn circle_point(center: Point<Pixels>, radius: f32, step: usize, steps: usize) -> Point<Pixels> {
+    let angle = std::f32::consts::TAU * step as f32 / steps as f32;
+    point(
+        center.x + px(radius * angle.cos()),
+        center.y + px(radius * angle.sin()),
+    )
+}
+
+/// 画主题揭示动画的圆盘 / 圆环。GPUI 0.3 没有子树的通用变换，因此用
+/// 自定义 canvas 绘制一个从按钮位置扩散的实心圆，覆盖层本身只做绘制。
+fn circle_path(center: Point<Pixels>, radius: f32, stroke: Option<Pixels>) -> Option<gpui::Path> {
+    if radius <= 0.0 {
+        return None;
+    }
+    let steps = 96usize;
+    let mut builder = match stroke {
+        Some(width) => PathBuilder::stroke(width),
+        None => PathBuilder::fill(),
+    };
+    for step in 0..=steps {
+        let at = circle_point(center, radius, step, steps);
+        if step == 0 {
+            builder.move_to(at);
+        } else {
+            builder.line_to(at);
+        }
+    }
+    builder.close();
+    builder.build().ok()
 }
 
 /// 把设置里的帧率上限与当前显示器刷新率合并为实际使用的上限。
@@ -465,9 +500,13 @@ impl IconMotion {
             // 齿轮六等分：转 60° 后落回自身形状。
             IconName::Settings => Self::Spin(-60.0),
             IconName::RefreshCw => Self::Spin(-360.0),
-            IconName::Download | IconName::ArrowDown | IconName::ChevronDown => {
-                Self::Nudge(0.0, 2.0)
-            }
+            IconName::Download
+            | IconName::FileDown
+            | IconName::HardDriveDownload
+            | IconName::ArrowDown
+            | IconName::ChevronDown => Self::Nudge(0.0, 2.0),
+            IconName::ListVideo => Self::Nudge(2.0, 0.0),
+            IconName::FolderOpen | IconName::Palette => Self::Swing(-10.0),
             IconName::ArrowUp | IconName::ChevronUp => Self::Nudge(0.0, -2.0),
             IconName::ExternalLink => Self::Nudge(1.5, -1.5),
             IconName::Sun | IconName::Moon => Self::Swing(180.0),
@@ -679,6 +718,9 @@ impl Palette {
 thread_local! {
     /// 自绘 Argus 风格控件在构建时需要读取当前强调色主题；由 AppView::render 每帧写入。
     static CURRENT_PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
+    /// `Label::new` 默认用调用点作为元素 ID；本应用大量 Label 通过同一个 `txt()`
+    /// 或循环创建，会让调试版的无障碍树出现重复节点。每帧按渲染顺序分配唯一 ID。
+    static LABEL_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
 fn set_current_palette(palette: Palette) {
@@ -689,6 +731,37 @@ fn ui_palette() -> Palette {
     CURRENT_PALETTE
         .with(|slot| slot.get())
         .unwrap_or_else(|| Palette::for_mode(true, rgb(0x4cc2ff)))
+}
+
+fn reset_label_ids() {
+    LABEL_SEQ.with(|slot| slot.set(0));
+}
+
+fn next_label_id() -> ElementId {
+    fn label_base() -> SharedString {
+        static LABEL_BASE: OnceLock<SharedString> = OnceLock::new();
+        LABEL_BASE
+            .get_or_init(|| SharedString::from("ui-label"))
+            .clone()
+    }
+
+    let sequence = LABEL_SEQ.with(|slot| {
+        let value = slot.get();
+        slot.set(value.wrapping_add(1));
+        value
+    });
+    ElementId::NamedInteger(label_base(), sequence)
+}
+
+#[derive(Clone, Copy)]
+struct ThemeReveal {
+    started: Instant,
+    origin: Point<Pixels>,
+    target_dark: bool,
+    target_bg: Rgba,
+    target_accent: Rgba,
+    switched: bool,
+    fade_started: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1122,6 +1195,22 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
+    const ALL: [Self; 4] = [
+        Self::Paths,
+        Self::Download,
+        Self::Network,
+        Self::Credentials,
+    ];
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Paths => IconName::FolderOpen,
+            Self::Download => IconName::HardDriveDownload,
+            Self::Network => IconName::Globe,
+            Self::Credentials => IconName::Palette,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Paths => "路径与工具",
@@ -1141,12 +1230,7 @@ impl SettingsSection {
     }
 
     fn from_index(index: usize) -> Self {
-        match index {
-            1 => Self::Download,
-            2 => Self::Network,
-            3 => Self::Credentials,
-            _ => Self::Paths,
-        }
+        Self::ALL.get(index).copied().unwrap_or(Self::Paths)
     }
 }
 
@@ -1157,6 +1241,15 @@ enum DownloadTab {
 }
 
 impl DownloadTab {
+    const ALL: [Self; 2] = [Self::Single, Self::Queue];
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Single => IconName::FileDown,
+            Self::Queue => IconName::ListVideo,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Single => "单个下载",
@@ -1172,27 +1265,37 @@ impl DownloadTab {
     }
 
     fn from_index(index: usize) -> Self {
-        if index == 1 {
-            Self::Queue
-        } else {
-            Self::Single
-        }
+        Self::ALL.get(index).copied().unwrap_or(Self::Single)
     }
 }
 
-struct SubnavMotion {
+struct NavMotion<const N: usize> {
+    prefix: &'static str,
     from: usize,
     to: usize,
     serial: u64,
+    started: Instant,
+    icons: [IconPlay; N],
 }
 
-impl SubnavMotion {
-    fn new(index: usize) -> Self {
+impl<const N: usize> NavMotion<N> {
+    fn new(prefix: &'static str, index: usize) -> Self {
         Self {
+            prefix,
             from: index,
             to: index,
             serial: 0,
+            started: Instant::now(),
+            icons: [IconPlay::default(); N],
         }
+    }
+
+    fn select(&mut self, index: usize) {
+        self.from = self.to;
+        self.to = index;
+        self.serial = self.serial.wrapping_add(1);
+        self.started = Instant::now();
+        self.icons[index].trigger();
     }
 }
 
@@ -1377,19 +1480,15 @@ pub struct AppView {
     home: PathBuf,
     config: Config,
     page: Page,
-    nav_from: usize,
-    nav_to: usize,
-    nav_serial: u64,
+    nav: NavMotion<{ NAV_PAGES.len() }>,
     page_enter: EntranceClock,
-    nav_started: Instant,
-    nav_icon_play: [IconPlay; NAV_PAGES.len()],
     nav_hovered: Option<usize>,
     nav_hover_bounds: [Rc<RefCell<Option<Bounds<Pixels>>>>; NAV_PAGES.len()],
     settings_section: SettingsSection,
-    settings_nav: SubnavMotion,
+    settings_nav: NavMotion<{ SettingsSection::ALL.len() }>,
     settings_enter: EntranceClock,
     download_tab: DownloadTab,
-    download_nav: SubnavMotion,
+    download_nav: NavMotion<{ DownloadTab::ALL.len() }>,
     download_enter: EntranceClock,
     open_select: Option<SelectKind>,
     select_popup_serial: u64,
@@ -1400,6 +1499,7 @@ pub struct AppView {
     fps_select_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     dark: bool,
     display_hz: f32,
+    theme_reveal: Option<ThemeReveal>,
     #[allow(dead_code)]
     display_observer: Option<Subscription>,
     sidebar_from: f32,
@@ -1604,7 +1704,10 @@ fn benchmark_requested() -> bool {
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let home = resolve_home();
-        let config = Config::load(&home);
+        let mut config = Config::load(&home);
+        if config.video_only {
+            config.audio_only = false;
+        }
         let default_work_dir = config.work_dir(&home);
         let queue = crate::model::load_queue(&home);
         let history = crate::model::load_history(&home);
@@ -1735,19 +1838,15 @@ impl AppView {
             home,
             config,
             page: initial_page,
-            nav_from: initial_index,
-            nav_to: initial_index,
-            nav_serial: 0,
+            nav: NavMotion::new("nav", initial_index),
             page_enter: EntranceClock::new(),
-            nav_started: Instant::now(),
-            nav_icon_play: [IconPlay::default(); NAV_PAGES.len()],
             nav_hovered: None,
             nav_hover_bounds: std::array::from_fn(|_| Rc::new(RefCell::new(None))),
             settings_section: initial_section,
-            settings_nav: SubnavMotion::new(initial_section.index()),
+            settings_nav: NavMotion::new("settings-nav", initial_section.index()),
             settings_enter: EntranceClock::new(),
             download_tab: initial_download_tab,
-            download_nav: SubnavMotion::new(initial_download_tab.index()),
+            download_nav: NavMotion::new("download-tab", initial_download_tab.index()),
             download_enter: EntranceClock::new(),
             open_select: None,
             select_popup_serial: 0,
@@ -1758,6 +1857,7 @@ impl AppView {
             fps_select_bounds: Rc::new(RefCell::new(None)),
             dark,
             display_hz,
+            theme_reveal: None,
             display_observer: None,
             sidebar_from: sidebar_width,
             sidebar_to: sidebar_width,
@@ -1852,7 +1952,7 @@ impl AppView {
             view.form_mp3 = false;
         }
         for url in cli_values("--add") {
-            view.add_urls(&url, true, false, false, cx);
+            view.add_urls(&url, false, cx);
         }
         if let Some(kind) = cli_values("--open-select").last().and_then(|value| {
             match value.to_ascii_lowercase().as_str() {
@@ -1918,7 +2018,8 @@ impl AppView {
     }
 
     fn begin_startup_network(&mut self, cx: &mut Context<Self>) {
-        if self.config.update_channel() == UpdateChannel::GithubMirror
+        if self.mock_update.is_none()
+            && self.config.update_channel() == UpdateChannel::GithubMirror
             && self.config.update_mirror.trim().is_empty()
         {
             self.start_mirror_test_async(true, true, cx);
@@ -1980,23 +2081,22 @@ impl AppView {
             return;
         }
         self.open_select = None;
-        self.nav_from = self.page.index();
-        self.nav_to = page.index();
-        self.nav_serial = self.nav_serial.wrapping_add(1);
-        self.nav_started = Instant::now();
+        self.nav.select(page.index());
         self.page_enter.restart();
-        self.nav_icon_play[page.index()].trigger();
         self.page = page;
         cx.notify();
+    }
+
+    fn open_update_settings(&mut self, cx: &mut Context<Self>) {
+        self.set_settings_section(SettingsSection::Network, cx);
+        self.navigate_to(Page::Settings, cx);
     }
 
     fn set_download_tab(&mut self, tab: DownloadTab, cx: &mut Context<Self>) {
         if self.download_tab == tab {
             return;
         }
-        self.download_nav.from = self.download_tab.index();
-        self.download_nav.to = tab.index();
-        self.download_nav.serial = self.download_nav.serial.wrapping_add(1);
+        self.download_nav.select(tab.index());
         self.download_enter.restart();
         self.download_tab = tab;
         cx.notify();
@@ -2008,9 +2108,7 @@ impl AppView {
             cx.notify();
             return;
         }
-        self.settings_nav.from = self.settings_section.index();
-        self.settings_nav.to = section.index();
-        self.settings_nav.serial = self.settings_nav.serial.wrapping_add(1);
+        self.settings_nav.select(section.index());
         self.settings_enter.restart();
         self.settings_section = section;
         cx.notify();
@@ -2087,11 +2185,11 @@ impl AppView {
     fn schedule_entrances(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.page_enter.pending && !self.page_enter.scheduled {
             self.page_enter.scheduled = true;
-            let serial = self.nav_serial;
+            let serial = self.nav.serial;
             let entity = cx.entity().downgrade();
             window.on_next_frame(move |_, cx| {
                 let _ = entity.update(cx, |view, cx| {
-                    if view.page_enter.pending && view.nav_serial == serial {
+                    if view.page_enter.pending && view.nav.serial == serial {
                         view.page_enter.begin();
                         cx.notify();
                     }
@@ -2165,6 +2263,9 @@ impl AppView {
                         "elapsed_seconds": elapsed.as_secs_f64(),
                         "fps": (fps * 100.0).round() / 100.0,
                         "vsync_limited": true,
+                        "startup_ready": view.startup_state == StartupState::Ready,
+                        "startup_failed": matches!(view.startup_state, StartupState::Failed(_)),
+                        "portable_ready": view.portable_ready,
                     });
                     let path = view.home.join("frame_benchmark.json");
                     if let Ok(text) = serde_json::to_string_pretty(&payload) {
@@ -2208,16 +2309,15 @@ impl AppView {
                     .await;
                 let changed = entity.update_in(cx, |view, _window, cx| match view.page {
                     Page::Download => {
-                        let next = if view.download_tab == DownloadTab::Single {
-                            DownloadTab::Queue
-                        } else {
-                            DownloadTab::Single
-                        };
+                        let next = DownloadTab::from_index(
+                            (view.download_tab.index() + 1) % DownloadTab::ALL.len(),
+                        );
                         view.set_download_tab(next, cx);
                     }
                     Page::Settings => {
-                        let next =
-                            SettingsSection::from_index((view.settings_section.index() + 1) % 4);
+                        let next = SettingsSection::from_index(
+                            (view.settings_section.index() + 1) % SettingsSection::ALL.len(),
+                        );
                         view.set_settings_section(next, cx);
                     }
                     _ => {}
@@ -2492,7 +2592,7 @@ impl AppView {
                 if manual {
                     self.status_message = self.remote_check_hint.clone();
                 }
-                if startup_check {
+                if startup_check && !status.forced {
                     if cli_flag("--start") && !self.queue.is_empty() {
                         self.begin_queue(false, cx);
                     }
@@ -2771,56 +2871,29 @@ impl AppView {
         }
     }
 
-    fn add_urls(
-        &mut self,
-        raw: &str,
-        dedupe: bool,
-        open_folder: bool,
-        prepend: bool,
-        cx: &mut Context<Self>,
-    ) -> usize {
-        let targets = normalize_targets(raw);
-        if targets.is_empty() {
-            self.status_message = "请先填写视频地址或视频号".into();
-            return 0;
-        }
-        let page = match self.queue_page(cx) {
-            Ok(page) => page,
+    fn add_urls(&mut self, raw: &str, start_now: bool, cx: &mut Context<Self>) -> usize {
+        let page = self.queue_page(cx);
+        let count = match enqueue_targets(
+            &mut self.queue,
+            &mut self.next_id,
+            raw,
+            page,
+            start_now,
+            |item| {
+                if !self.form_mp3 || self.config.video_only {
+                    item.quality = self.form_quality.clone();
+                }
+                item.audio_mp3 = self.form_mp3 && !self.config.video_only;
+                item.video_only =
+                    self.form_video_only && !item.audio_mp3 && !self.config.audio_only;
+            },
+        ) {
+            Ok(count) => count,
             Err(error) => {
                 self.status_message = error;
                 return 0;
             }
         };
-        let quality = if self.form_mp3 {
-            String::new()
-        } else {
-            self.form_quality.clone()
-        };
-        let mut added = Vec::new();
-        for url in targets {
-            if dedupe && self.queue.iter().any(|item| item.url == url) {
-                continue;
-            }
-            let mut item = QueueItem::new(self.next_id, url);
-            self.next_id = self.next_id.wrapping_add(1);
-            item.page = page.clone();
-            item.quality = quality.clone();
-            item.audio_mp3 = self.form_mp3;
-            item.video_only = self.form_video_only && !self.form_mp3;
-            item.open_folder = open_folder;
-            added.push(item);
-        }
-        if added.is_empty() {
-            self.status_message = "这些地址已在队列中".into();
-            return 0;
-        }
-        let count = added.len();
-        if prepend {
-            added.append(&mut self.queue);
-            self.queue = added;
-        } else {
-            self.queue.extend(added);
-        }
         self.persist_queue();
         self.status_message = format!("已加入 {count} 项到队列");
         count
@@ -2843,13 +2916,7 @@ impl AppView {
         } else {
             single_target(&self.url_input.read(cx).value())
         };
-        if start_now {
-            let targets = normalize_targets(&raw);
-            self.queue
-                .retain(|item| !targets.iter().any(|url| url == &item.url));
-            self.persist_queue();
-        }
-        let added = self.add_urls(&raw, true, start_now, start_now, cx);
+        let added = self.add_urls(&raw, start_now, cx);
         if added == 0 {
             cx.notify();
             return;
@@ -2862,7 +2929,8 @@ impl AppView {
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
         if start_now {
-            self.begin_queue(false, cx);
+            // 单个下载只启动刚插入的首项；队列页才重置并调度其他任务。
+            self.start_item(0, cx);
         }
         cx.notify();
     }
@@ -3047,14 +3115,16 @@ impl AppView {
     }
 
     fn stop_queue(&mut self, cx: &mut Context<Self>) {
-        self.queue_running = false;
-        self.queue_open_on_finish = false;
-        for item in &mut self.queue {
-            if item.status == QueueStatus::Pending {
-                item.status = QueueStatus::Stopped;
-                item.message = "队列已停止".into();
+        if self.queue_running {
+            for item in &mut self.queue {
+                if item.status == QueueStatus::Pending {
+                    item.status = QueueStatus::Stopped;
+                    item.message = "队列已停止".into();
+                }
             }
         }
+        self.queue_running = false;
+        self.queue_open_on_finish = false;
         if let Some(control) = self.active_control.clone() {
             self.stopping = true;
             control.stop();
@@ -3375,7 +3445,7 @@ impl AppView {
         let save_error = self.config.save(&self.home).err();
         self.remote_requests.cancel();
         self.remote_loading = false;
-        self.status_message = format!("已选择国内镜像：{}", mirror.label);
+        self.status_message = format!("已选择国内镜像：{}", mirror.host);
         if let Some(error) = save_error {
             self.status_message = error;
         }
@@ -3392,7 +3462,7 @@ impl AppView {
     fn select_startup_mirror(&mut self, id: &str, cx: &mut Context<Self>) {
         let mirror = crate::model::github_mirror(id);
         self.config.update_mirror = mirror.id.to_string();
-        self.status_message = format!("已选择 {}，请点击确认继续", mirror.label);
+        self.status_message = format!("已选择 {}，请点击确认继续", mirror.host);
         cx.notify();
     }
 
@@ -3405,8 +3475,7 @@ impl AppView {
         if let Some(error) = save_error {
             self.status_message = error;
         } else {
-            self.status_message =
-                format!("已确认国内镜像：{}", self.config.selected_mirror().label);
+            self.status_message = format!("已确认国内镜像：{}", self.config.selected_mirror().host);
         }
         self.fetch_remote_async(false, cx);
         cx.notify();
@@ -3467,6 +3536,8 @@ impl AppView {
     }
 
     fn apply_theme_mode(&mut self, mode: &str, cx: &mut Context<Self>) {
+        // 从设置卡片切换外观时立即完成；正在进行的圆形揭示动画直接取消。
+        self.theme_reveal = None;
         self.config.appearance_mode = mode.to_string();
         self.dark = self.config.dark();
         self.apply_component_theme(cx);
@@ -3485,8 +3556,7 @@ impl AppView {
         cx.notify();
     }
 
-    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        let dark = !self.dark;
+    fn set_theme_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
         self.dark = dark;
         self.config.appearance_mode = if dark { "Dark" } else { "Light" }.into();
         if let Err(error) = self.config.save(&self.home) {
@@ -3496,14 +3566,66 @@ impl AppView {
         cx.notify();
     }
 
+    fn toggle_theme_animated(
+        &mut self,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.theme_reveal.is_some() {
+            return;
+        }
+        let target_dark = !self.dark;
+        if cx.reduce_motion() {
+            self.set_theme_dark(target_dark, cx);
+            return;
+        }
+        let target = Palette::for_mode(target_dark, accent_color(&self.config, target_dark));
+        self.theme_reveal = Some(ThemeReveal {
+            started: Instant::now(),
+            origin,
+            target_dark,
+            target_bg: target.bg,
+            target_accent: target.accent,
+            switched: false,
+            fade_started: None,
+        });
+        let entity = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(THEME_REVEAL_EXPAND_MS))
+                .await;
+            let _ = entity.update_in(cx, |view, _window, cx| {
+                let target_dark = {
+                    let Some(reveal) = view.theme_reveal.as_mut() else {
+                        return;
+                    };
+                    if reveal.switched {
+                        return;
+                    }
+                    reveal.switched = true;
+                    reveal.fade_started = Some(Instant::now());
+                    reveal.target_dark
+                };
+                view.set_theme_dark(target_dark, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn form_option_summary(&self) -> String {
         let page = match self.page_mode {
             PageMode::All => "全部分 P",
             PageMode::Last => "仅最后分 P",
             PageMode::Specific => "指定分 P",
         };
-        if self.form_mp3 {
+        if self.config.video_only {
+            format!("{page} · 仅视频")
+        } else if self.form_mp3 {
             format!("{page} · MP3")
+        } else if self.config.audio_only {
+            format!("{page} · 仅音频")
         } else if self.form_quality.is_empty() {
             format!("{page} · 跟随全局清晰度")
         } else {
@@ -3513,134 +3635,137 @@ impl AppView {
 }
 
 impl AppView {
-    fn render_titlebar(&self, theme: Palette) -> AnyElement {
+    fn render_titlebar(&self, theme: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let theme_icon = if self.dark {
+            IconName::Sun
+        } else {
+            IconName::Moon
+        };
+        let theme_tip = if self.dark {
+            "切换到浅色主题"
+        } else {
+            "切换到深色主题"
+        };
+        let theme_button = Button::new("title-theme-toggle")
+            .ghost()
+            .small()
+            .icon(theme_icon)
+            .tooltip(theme_tip)
+            .accessibility_label(theme_tip)
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                this.toggle_theme_animated(event.position(), window, cx);
+            }));
         TitleBar::new()
             .bg(theme.bg)
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w(px(0.))
                     .items_center()
+                    .justify_between()
                     .gap(px(10.))
+                    .pr(px(6.))
                     .child(
-                        div()
-                            .w(px(26.))
-                            .h(px(26.))
-                            .rounded(px(8.))
-                            .bg(theme.accent)
-                            .flex()
+                        h_flex()
                             .items_center()
-                            .justify_center()
-                            .child(Icon::new(IconName::Download).text_color(theme.on_accent)),
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .rounded(px(8.))
+                                    .bg(theme.accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::Download).text_color(theme.on_accent),
+                                    ),
+                            )
+                            .child(txt("BiliDownloader", 15., theme.ink, FontWeight::SEMIBOLD)),
                     )
-                    .child(txt("BiliDownloader", 15., theme.ink, FontWeight::SEMIBOLD)),
+                    .child(theme_button),
             )
             .into_any_element()
     }
 
+    /// 主题切换时从右上角按钮位置扩散到全窗口的圆形揭示动画。
+    fn render_theme_reveal(&self) -> Option<AnyElement> {
+        let reveal = self.theme_reveal?;
+        let (radius_ratio, fill_alpha, ring_alpha) = if reveal.switched {
+            let fade = reveal
+                .fade_started
+                .map(|started| {
+                    started.elapsed().as_secs_f32() / (THEME_REVEAL_FADE_MS as f32 / 1000.0)
+                })
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            (1.0, 1.0 - winui_ease_out(fade), 0.0)
+        } else {
+            let expand = (reveal.started.elapsed().as_secs_f32()
+                / (THEME_REVEAL_EXPAND_MS as f32 / 1000.0))
+                .clamp(0.0, 1.0);
+            (cubic_bezier(0.4, 0.0, 0.2, 1.0, expand), 1.0, 1.0)
+        };
+        if fill_alpha <= 0.001 {
+            return None;
+        }
+        let origin = reveal.origin;
+        let target_bg = reveal.target_bg;
+        let target_accent = reveal.target_accent;
+        let overlay = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let corners = [
+                    bounds.origin,
+                    point(bounds.origin.x + bounds.size.width, bounds.origin.y),
+                    point(bounds.origin.x, bounds.origin.y + bounds.size.height),
+                    point(
+                        bounds.origin.x + bounds.size.width,
+                        bounds.origin.y + bounds.size.height,
+                    ),
+                ];
+                let max_radius = corners
+                    .iter()
+                    .map(|corner| {
+                        let dx = f32::from(corner.x - origin.x);
+                        let dy = f32::from(corner.y - origin.y);
+                        (dx * dx + dy * dy).sqrt()
+                    })
+                    .fold(0.0, f32::max)
+                    + 8.0;
+                let radius = max_radius * radius_ratio.max(0.001);
+                if let Some(path) = circle_path(origin, radius, None) {
+                    window.paint_path(path, target_bg.opacity(fill_alpha));
+                }
+                if ring_alpha > 0.0 {
+                    if let Some(path) = circle_path(origin, radius, Some(px(10.))) {
+                        window.paint_path(path, target_accent.opacity(0.16 * ring_alpha));
+                    }
+                    if let Some(path) = circle_path(origin, radius, Some(px(2.))) {
+                        window.paint_path(path, target_accent.opacity(0.55 * ring_alpha));
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .size_full();
+        Some(overlay.into_any_element())
+    }
+
     fn render_sidebar(&mut self, theme: Palette, cx: &mut Context<Self>) -> AnyElement {
         let collapsed = self.config.sidebar_collapsed;
-        let previous_page = Page::from_index(self.nav_from);
-        let mut items: Vec<AnyElement> = Vec::new();
+        let mut top_items: Vec<AnyElement> = Vec::new();
+        let mut bottom_items: Vec<AnyElement> = Vec::new();
         for page in NAV_PAGES {
             let index = page.index();
-            let active = self.page == page;
-            let transitioning = page == self.page || page == previous_page;
-            let to_text = if active { theme.ink } else { theme.muted };
-            let from_text = if page == previous_page {
-                theme.ink
-            } else {
-                theme.muted
-            };
-            let to_icon = if active { theme.accent } else { theme.faint };
-            let from_icon = if page == previous_page {
-                theme.accent
-            } else {
-                theme.faint
-            };
-            let color_active =
-                transitioning && self.nav_started.elapsed() < Duration::from_millis(250);
-            let icon_motion = self.nav_icon_play[index].motion(page.icon());
-            let icon: AnyElement = if WINUI_REDUCE_MOTION.load(Ordering::Relaxed) {
-                Icon::new(page.icon())
-                    .size_4()
-                    .text_color(to_icon)
-                    .into_any_element()
-            } else if color_active || icon_motion.is_some() {
-                let color_duration = if color_active { 250 } else { 0 };
-                let motion_duration = icon_motion
-                    .map(|(motion, _, _)| motion.duration().as_millis() as u64)
-                    .unwrap_or(0);
-                let duration = color_duration.max(motion_duration);
-                let key = ElementId::NamedInteger(
-                    SharedString::from(format!("nav-icon-{}-{}", page.label(), self.nav_serial)),
-                    self.nav_icon_play[index].plays,
-                );
-                let nav_started = self.nav_started;
-                Icon::new(page.icon())
-                    .size_4()
-                    .with_animation(
-                        key,
-                        winui_animation(duration, winui_ease_enter),
-                        move |icon, _| {
-                            let mut icon = if color_active {
-                                let t =
-                                    (nav_started.elapsed().as_secs_f32() / 0.25).clamp(0.0, 1.0);
-                                icon.text_color(mix_rgba(from_icon, to_icon, winui_ease_out(t)))
-                            } else {
-                                icon.text_color(to_icon)
-                            };
-                            if let Some((motion, since, _)) = icon_motion {
-                                let t = motion.played(Some(since), Instant::now()).unwrap_or(1.0);
-                                let pose = motion.pose(t);
-                                if pose != IconPose::REST {
-                                    icon = icon.transform(pose.transformation());
-                                }
-                            }
-                            icon
-                        },
-                    )
-                    .into_any_element()
-            } else {
-                Icon::new(page.icon())
-                    .size_4()
-                    .text_color(to_icon)
-                    .into_any_element()
-            };
-            let label: AnyElement = if transitioning {
-                Label::new(page.label())
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .with_animation(
-                        SharedString::from(format!(
-                            "nav-label-color-{}-{}",
-                            page.label(),
-                            self.nav_serial
-                        )),
-                        winui_color_motion(),
-                        move |this, delta| this.text_color(mix_rgba(from_text, to_text, delta)),
-                    )
-                    .into_any_element()
-            } else {
-                txt(page.label(), 13., to_text, FontWeight::MEDIUM).into_any_element()
-            };
             let bounds_slot = self.nav_hover_bounds[index].clone();
-            let mut item = h_flex()
-                .id(SharedString::from(format!("nav-{}", page.label())))
-                .w_full()
+            let item = self
+                .nav
+                .item(index, page.label(), page.icon(), collapsed, theme)
                 .h(px(NAV_ITEM_HEIGHT))
-                .items_center()
-                .gap(px(if collapsed { 0.0 } else { 10.0 }))
-                .px(px(if collapsed { 0.0 } else { 14.0 }))
-                .rounded(px(4.))
-                .bg(theme.transparent)
-                .cursor_pointer()
-                .hover(move |style| {
-                    style.bg(if active {
-                        theme.hover_strong
-                    } else {
-                        theme.hover
-                    })
-                })
-                .active(move |style| style.bg(theme.press))
                 .on_prepaint(move |bounds, _, _| {
                     *bounds_slot.borrow_mut() = Some(bounds);
                 })
@@ -3648,70 +3773,45 @@ impl AppView {
                     if *hovered {
                         this.nav_hovered = Some(index);
                         if !cx.reduce_motion() {
-                            this.nav_icon_play[index].trigger();
+                            this.nav.icons[index].trigger();
                         }
                     } else if this.nav_hovered == Some(index) {
                         this.nav_hovered = None;
                     }
                     cx.notify();
                 }))
-                .on_click(cx.listener(move |this, _, _, cx| this.navigate_to(page, cx)))
-                .child(icon);
-            if collapsed {
-                item = item.justify_center();
+                .on_click(cx.listener(move |this, _, _, cx| this.navigate_to(page, cx)));
+            if index < 3 {
+                top_items.push(item.into_any_element());
             } else {
-                item = item.child(label);
+                bottom_items.push(item.into_any_element());
             }
-            items.push(item.into_any_element());
         }
 
-        let from = self.nav_from as f32;
-        let to = self.nav_to as f32;
-        let step = NAV_ITEM_HEIGHT + NAV_GAP;
-        let mut selection_face = div()
-            .absolute()
-            .left(px(0.))
-            .right(px(0.))
-            .top(px(0.))
-            .h(px(NAV_ITEM_HEIGHT))
-            .rounded(px(4.))
-            .border_1()
-            .border_color(theme.stroke)
-            .bg(theme.control_checked);
-        if theme.control_checked.a >= 1.0 {
-            selection_face = selection_face.shadow(vec![BoxShadow {
-                color: rgba(0x00000014).into(),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(2.),
-                spread_radius: px(0.),
-                inset: false,
-            }]);
-        }
-        let selection = selection_face
-            .with_animation(
-                SharedString::from(format!("nav-selection-{}", self.nav_serial)),
-                winui_move_motion(),
-                move |this, delta| {
-                    let position = from + (to - from) * delta;
-                    this.top(px(position * step))
-                },
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(1.))
-                    .top(px((NAV_ITEM_HEIGHT - 16.0) / 2.0))
-                    .w(px(3.))
-                    .h(px(16.))
-                    .rounded(px(2.))
-                    .bg(theme.accent),
-            );
-        let nav_list = v_flex()
+        let top_selection = self.nav.selection(0..3, NAV_ITEM_HEIGHT, NAV_GAP, theme);
+        let bottom_selection =
+            self.nav
+                .selection(3..NAV_PAGES.len(), NAV_ITEM_HEIGHT, NAV_GAP, theme);
+        let top_nav = v_flex()
             .relative()
             .w_full()
             .gap(px(NAV_GAP))
-            .child(selection)
-            .children(items);
+            .children(top_selection)
+            .children(top_items);
+        let bottom_nav = v_flex()
+            .relative()
+            .w_full()
+            .gap(px(NAV_GAP))
+            .children(bottom_selection)
+            .children(bottom_items);
+        let nav_area = v_flex()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.))
+            .justify_between()
+            .child(div().px(px(8.)).child(top_nav))
+            .child(div().px(px(8.)).child(bottom_nav))
+            .into_any_element();
 
         let busy = self.busy();
         let state_color = if busy { theme.amber } else { theme.green };
@@ -3763,38 +3863,6 @@ impl AppView {
             } else {
                 txt("队列停止时会保留进度", 10., theme.faint, FontWeight::NORMAL).into_any_element()
             });
-
-        let theme_icon = if self.dark {
-            IconName::Sun
-        } else {
-            IconName::Moon
-        };
-        let theme_tip = if self.dark {
-            "切换到浅色主题"
-        } else {
-            "切换到深色主题"
-        };
-        let theme_button: AnyElement = if collapsed {
-            Button::new("theme-toggle")
-                .ghost()
-                .icon(theme_icon)
-                .tooltip(theme_tip)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
-                .into_any_element()
-        } else {
-            Button::new("theme-toggle")
-                .outline()
-                .w_full()
-                .icon(theme_icon)
-                .label(if self.dark {
-                    "浅色模式"
-                } else {
-                    "深色模式"
-                })
-                .tooltip(theme_tip)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
-                .into_any_element()
-        };
 
         let compact_status = v_flex()
             .w(px(36.))
@@ -3865,7 +3933,6 @@ impl AppView {
                 .pb(px(10.))
                 .gap(px(8.))
                 .child(compact_status)
-                .child(theme_button)
                 .into_any_element()
         } else {
             v_flex()
@@ -3874,7 +3941,6 @@ impl AppView {
                 .pb(px(10.))
                 .gap(px(8.))
                 .child(status_card)
-                .child(theme_button)
                 .into_any_element()
         };
 
@@ -3887,8 +3953,7 @@ impl AppView {
             .border_r_1()
             .border_color(theme.stroke)
             .child(header)
-            .child(div().px(px(8.)).child(nav_list))
-            .child(div().flex_1())
+            .child(nav_area)
             .child(footer)
             .with_animation(
                 SharedString::from(format!("sidebar-width-{}", self.sidebar_serial)),
@@ -4372,7 +4437,7 @@ impl AppView {
     }
 
     fn render_startup_gate(&mut self, theme: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let titlebar = self.render_titlebar(theme);
+        let titlebar = self.render_titlebar(theme, cx);
         let failed = matches!(self.startup_state, StartupState::Failed(_));
         let environment_failed = failed && !self.portable_ready;
         let preparing = !failed && !self.portable_ready;
@@ -4537,7 +4602,7 @@ impl AppView {
         }
 
         if self.mirror_confirm_pending {
-            let selected_label = self.config.selected_mirror().label;
+            let selected_label = self.config.selected_mirror().host;
             card = card.child(
                 h_flex()
                     .w_full()
@@ -4971,42 +5036,19 @@ impl AppView {
     }
 
     fn render_download_subnav(&mut self, theme: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let previous = DownloadTab::from_index(self.download_nav.from);
-        let mut items: Vec<AnyElement> = Vec::new();
-        for tab in [DownloadTab::Single, DownloadTab::Queue] {
-            items.push(secondary_nav_item(
-                &format!("download-tab-{}", tab.label()),
-                tab.label(),
-                self.download_tab == tab,
-                previous == tab,
-                "download-tab",
-                self.download_nav.serial,
-                theme,
-                cx,
-                move |this, cx| this.set_download_tab(tab, cx),
-            ));
-        }
-        let selection = secondary_selection("download-tab", &self.download_nav, theme);
-        let nav = v_flex()
-            .relative()
-            .w_full()
-            .gap(px(SECONDARY_NAV_GAP))
-            .p(px(SECONDARY_TRACK_PADDING))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme.stroke)
-            .bg(theme.layer)
-            .child(selection)
-            .children(items);
-        v_flex()
-            .w(px(SECONDARY_NAV_WIDTH))
-            .flex_shrink_0()
-            .h_full()
-            .gap(px(8.))
-            .pt(px(2.))
-            .child(txt("下载方式", 11., theme.faint, FontWeight::SEMIBOLD))
-            .child(nav)
-            .into_any_element()
+        let items = DownloadTab::ALL.map(|tab| {
+            let index = tab.index();
+            self.download_nav
+                .item(index, tab.label(), tab.icon(), false, theme)
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered && !cx.reduce_motion() {
+                        this.download_nav.icons[index].trigger();
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_download_tab(tab, cx)))
+        });
+        self.download_nav.secondary_track("下载方式", items, theme)
     }
 
     fn render_download_single_content(
@@ -5113,12 +5155,14 @@ impl AppView {
         } else {
             format!("跟随全局（{}）", self.config.dfn_priority.trim())
         };
+        let mp3 = self.form_mp3 && !self.config.video_only;
+        let audio_only = mp3 || self.config.audio_only;
         let mut quality_chips: Vec<AnyElement> = Vec::new();
         quality_chips.push(choice_chip(
             "quality-global",
             &follow_label,
-            !self.form_mp3 && self.form_quality.is_empty(),
-            busy || self.form_mp3,
+            !audio_only && self.form_quality.is_empty(),
+            busy || audio_only,
             theme,
             cx,
             |this, cx| {
@@ -5133,8 +5177,8 @@ impl AppView {
             quality_chips.push(choice_chip(
                 &format!("quality-{value}"),
                 label,
-                !self.form_mp3 && self.form_quality == value,
-                busy || self.form_mp3,
+                !audio_only && self.form_quality == value,
+                busy || audio_only,
                 theme,
                 cx,
                 move |this, cx| {
@@ -5220,8 +5264,8 @@ impl AppView {
                     .child(txt("仅下载音频（MP3）", 12., theme.ink, FontWeight::NORMAL))
                     .child(
                         Switch::new("form-mp3")
-                            .checked(self.form_mp3)
-                            .disabled(busy)
+                            .checked(mp3)
+                            .disabled(busy || self.config.video_only)
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.form_mp3 = *checked;
                                 if *checked {
@@ -5239,8 +5283,10 @@ impl AppView {
                     .child(txt("仅下载视频", 12., theme.ink, FontWeight::NORMAL))
                     .child(
                         Switch::new("form-video-only")
-                            .checked(self.form_video_only)
-                            .disabled(busy || self.form_mp3)
+                            .checked(
+                                self.config.video_only || (self.form_video_only && !audio_only),
+                            )
+                            .disabled(busy || audio_only || self.config.video_only)
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.form_video_only = *checked;
                                 cx.notify();
@@ -5248,8 +5294,12 @@ impl AppView {
                     ),
             );
 
-        let hint = if self.form_mp3 {
+        let hint = if self.config.video_only {
+            "已在设置中开启「全局强制仅下载视频」。"
+        } else if mp3 {
             "MP3 模式会跳过封面、字幕与弹幕，下载完成后由 ffmpeg 转为 MP3。"
+        } else if self.config.audio_only {
+            "已在设置中开启「全局强制仅下载音频」。"
         } else {
             "全部分 P 会显式传入 -p ALL，避免番剧只下载第 1 集。"
         };
@@ -5507,8 +5557,10 @@ impl AppView {
                         .icon(IconName::SquareStop)
                         .label(if self.stopping {
                             "停止中…"
-                        } else {
+                        } else if self.queue_running {
                             "停止队列"
+                        } else {
+                            "停止下载"
                         })
                         .disabled(self.stopping || self.active_control.is_none())
                         .on_click(cx.listener(|this, _, _, cx| this.stop_queue(cx))),
@@ -5538,7 +5590,7 @@ impl AppView {
                     h_flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(pill(&item.summary(), theme.violet))
+                        .child(pill(&item.summary(&self.config), theme.violet))
                         .child(pill(&item.message, theme.accent)),
                 )
                 .child(
@@ -5700,15 +5752,17 @@ impl AppView {
             .queue
             .iter()
             .any(|item| item.status != QueueStatus::Success);
-        let start_button: AnyElement = if self.queue_running {
+        let start_button: AnyElement = if busy {
             Button::new("queue-stop-top")
                 .danger()
                 .outline()
                 .icon(IconName::SquareStop)
                 .label(if self.stopping {
                     "停止中…"
-                } else {
+                } else if self.queue_running {
                     "停止队列"
+                } else {
+                    "停止下载"
                 })
                 .disabled(self.stopping)
                 .on_click(cx.listener(|this, _, _, cx| this.stop_queue(cx)))
@@ -5911,7 +5965,7 @@ impl AppView {
                             ),
                     )
                     .child(div().w(px(162.)).child(txt(
-                        item.summary(),
+                        item.summary(&self.config),
                         11.,
                         theme.muted,
                         FontWeight::NORMAL,
@@ -6648,47 +6702,19 @@ impl AppView {
     }
 
     fn render_settings_subnav(&mut self, theme: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let previous = SettingsSection::from_index(self.settings_nav.from);
-        let mut items: Vec<AnyElement> = Vec::new();
-        for section in [
-            SettingsSection::Paths,
-            SettingsSection::Download,
-            SettingsSection::Network,
-            SettingsSection::Credentials,
-        ] {
-            items.push(secondary_nav_item(
-                &format!("settings-nav-{}", section.label()),
-                section.label(),
-                self.settings_section == section,
-                previous == section,
-                "settings-subnav",
-                self.settings_nav.serial,
-                theme,
-                cx,
-                move |this, cx| this.set_settings_section(section, cx),
-            ));
-        }
-        let selection = secondary_selection("settings-subnav", &self.settings_nav, theme);
-        let nav = v_flex()
-            .relative()
-            .w_full()
-            .gap(px(SECONDARY_NAV_GAP))
-            .p(px(SECONDARY_TRACK_PADDING))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(theme.stroke)
-            .bg(theme.layer)
-            .child(selection)
-            .children(items);
-        v_flex()
-            .w(px(SECONDARY_NAV_WIDTH))
-            .flex_shrink_0()
-            .h_full()
-            .gap(px(8.))
-            .pt(px(2.))
-            .child(txt("设置分类", 11., theme.faint, FontWeight::SEMIBOLD))
-            .child(nav)
-            .into_any_element()
+        let items = SettingsSection::ALL.map(|section| {
+            let index = section.index();
+            self.settings_nav
+                .item(index, section.label(), section.icon(), false, theme)
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered && !cx.reduce_motion() {
+                        this.settings_nav.icons[index].trigger();
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_settings_section(section, cx)))
+        });
+        self.settings_nav.secondary_track("设置分类", items, theme)
     }
 
     fn render_settings_body(&mut self, theme: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -6827,7 +6853,12 @@ impl AppView {
                         false,
                         theme,
                         cx,
-                        |this, checked, _| this.config.video_only = checked,
+                        |this, checked, _| {
+                            this.config.video_only = checked;
+                            if checked {
+                                this.config.audio_only = false;
+                            }
+                        },
                     ),
                     Self::switch_row(
                         "cfg-audio-only",
@@ -6837,7 +6868,12 @@ impl AppView {
                         false,
                         theme,
                         cx,
-                        |this, checked, _| this.config.audio_only = checked,
+                        |this, checked, _| {
+                            this.config.audio_only = checked;
+                            if checked {
+                                this.config.video_only = false;
+                            }
+                        },
                     ),
                 ];
                 let processing = vec![
@@ -7041,8 +7077,10 @@ impl AppView {
                         theme,
                     ),
                 ];
+                let update_card = self.render_update_channel_card(theme, cx);
                 v_flex()
                     .gap(px(12.))
+                    .child(update_card)
                     .child(section_card(
                         "接口开关",
                         "直接把对应参数传给 BBDown，不会改变登录检测接口。",
@@ -7456,6 +7494,139 @@ impl AppView {
 }
 
 impl AppView {
+    /// 设置页“网络与接口”中的更新通道卡片：切换检测通道并测试国内镜像。
+    fn render_update_channel_card(&mut self, theme: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let channel = self.config.update_channel();
+        let channel_trigger = winui_select_trigger(
+            "update-channel-trigger",
+            channel.label(),
+            self.open_select == Some(SelectKind::UpdateChannel),
+            self.update_channel_select_bounds.clone(),
+            theme,
+            cx,
+            SelectKind::UpdateChannel,
+        );
+        let mut rows: Vec<AnyElement> = vec![
+            option_row(
+                "当前通道",
+                "GitHub Raw（备用）或 GitHub 国内镜像（默认）；切换后立即保存并重新检测更新。",
+                theme,
+                channel_trigger,
+            ),
+            option_row(
+                "国内镜像测速",
+                "测试各 GitHub 国内镜像的可用性与延迟，并选择最快镜像；切回国内镜像后会立即重新检测更新。",
+                theme,
+                Button::new("update-mirror-test")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .label(if self.mirror_testing {
+                        "测速中…"
+                    } else {
+                        "重新测速"
+                    })
+                    .disabled(self.mirror_testing)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let fetch_after =
+                            this.config.update_channel() == UpdateChannel::GithubMirror;
+                        this.start_mirror_test_async(fetch_after, false, cx);
+                    }))
+                    .into_any_element(),
+            ),
+        ];
+        if self.mirror_tests.is_empty() {
+            rows.push(
+                txt(
+                    if self.mirror_testing {
+                        "正在并行测试各镜像的可用性与延迟…"
+                    } else {
+                        "尚未测速。首次启动会自动测速，也可以点击「重新测速」检测当前网络下各镜像的延迟。"
+                    },
+                    11.,
+                    theme.faint,
+                    FontWeight::NORMAL,
+                )
+                .into_any_element(),
+            );
+        } else {
+            for result in &self.mirror_tests {
+                let selected = result.id == self.config.update_mirror;
+                let latency = result
+                    .latency_ms
+                    .map(|latency| format!("{latency} ms"))
+                    .unwrap_or_else(|| "失败".into());
+                let color = if result.latency_ms.is_some() {
+                    theme.green
+                } else {
+                    theme.danger
+                };
+                let id = result.id.clone();
+                rows.push(
+                    h_flex()
+                        .id(SharedString::from(format!("mirror-option-{}", result.id)))
+                        .w_full()
+                        .h(px(32.))
+                        .px(px(8.))
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .rounded(px(4.))
+                        .bg(if selected {
+                            theme.control_checked
+                        } else {
+                            theme.transparent
+                        })
+                        .hover(move |style| {
+                            style.bg(if selected {
+                                theme.control_checked
+                            } else {
+                                theme.hover
+                            })
+                        })
+                        .active(move |style| style.bg(theme.press))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_update_mirror(&id, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(div().size(px(7.)).rounded_full().bg(if selected {
+                                    theme.accent
+                                } else {
+                                    color
+                                }))
+                                .child(txt(
+                                    result.label.clone(),
+                                    12.,
+                                    theme.ink,
+                                    FontWeight::NORMAL,
+                                )),
+                        )
+                        .child(txt(
+                            if selected {
+                                format!("{latency} · 当前")
+                            } else {
+                                latency
+                            },
+                            11.,
+                            color,
+                            FontWeight::MEDIUM,
+                        ))
+                        .into_any_element(),
+                );
+            }
+        }
+        section_card(
+            "更新通道",
+            "在这里切换更新检测通道并测试国内镜像；关于页只保留版本信息。",
+            theme,
+            rows,
+        )
+    }
+
     fn render_about_page(&mut self, theme: Palette, cx: &mut Context<Self>) -> AnyElement {
         let header = page_header(
             "关于",
@@ -7716,7 +7887,7 @@ impl AppView {
                     if update.forced {
                         "发现新版本，远端标记为强制更新；本版本必须更新后才能继续使用。"
                     } else if newer {
-                        "发现新版本，请选择更新通道下载。"
+                        "发现新版本，请在弹出的更新窗口中选择下载入口。"
                     } else if failed {
                         "更新检测失败。"
                     } else if self.remote.fetched {
@@ -7749,135 +7920,30 @@ impl AppView {
                 .into_any_element(),
             );
         }
-        let channel = self.config.update_channel();
-        let channel_trigger = winui_select_trigger(
-            "update-channel-trigger",
-            channel.label(),
-            self.open_select == Some(SelectKind::UpdateChannel),
-            self.update_channel_select_bounds.clone(),
+        update_rows.push(
+            txt(
+                "更新通道切换与镜像测速已移至设置。",
+                11.,
+                theme.faint,
+                FontWeight::NORMAL,
+            )
+            .into_any_element(),
+        );
+        update_rows.push(
+            Button::new("about-open-update-settings")
+                .outline()
+                .w_full()
+                .icon(IconName::Settings)
+                .label("转到设置修改")
+                .on_click(cx.listener(|this, _, _, cx| this.open_update_settings(cx)))
+                .into_any_element(),
+        );
+        let update_card = section_card(
+            "版本信息",
+            "查看当前版本、远端版本与更新检查结果；更新通道切换与镜像测速请在设置中修改。",
             theme,
-            cx,
-            SelectKind::UpdateChannel,
+            update_rows,
         );
-        update_rows.push(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(txt("当前通道", 12., theme.muted, FontWeight::NORMAL))
-                .child(channel_trigger)
-                .into_any_element(),
-        );
-        update_rows.push(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(txt("国内镜像测速", 12., theme.muted, FontWeight::NORMAL))
-                .child(
-                    Button::new("update-mirror-test")
-                        .ghost()
-                        .small()
-                        .icon(IconName::RefreshCw)
-                        .label(if self.mirror_testing {
-                            "测速中…"
-                        } else {
-                            "重新测速"
-                        })
-                        .disabled(self.mirror_testing)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let fetch_after =
-                                this.config.update_channel() == UpdateChannel::GithubMirror;
-                            this.start_mirror_test_async(fetch_after, false, cx);
-                        })),
-                )
-                .into_any_element(),
-        );
-        if self.mirror_tests.is_empty() {
-            update_rows.push(
-                txt(
-                    if self.mirror_testing {
-                        "正在并行测试各镜像的可用性与延迟…"
-                    } else {
-                        "尚未测速。首次启动会自动测速，也可以点击「重新测速」检测当前网络下各镜像的延迟。"
-                    },
-                    11.,
-                    theme.faint,
-                    FontWeight::NORMAL,
-                )
-                .into_any_element(),
-            );
-        } else {
-            for result in &self.mirror_tests {
-                let selected = result.id == self.config.update_mirror;
-                let latency = result
-                    .latency_ms
-                    .map(|latency| format!("{latency} ms"))
-                    .unwrap_or_else(|| "失败".into());
-                let color = if result.latency_ms.is_some() {
-                    theme.green
-                } else {
-                    theme.danger
-                };
-                let id = result.id.clone();
-                update_rows.push(
-                    h_flex()
-                        .id(SharedString::from(format!("mirror-option-{}", result.id)))
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .bg(if selected {
-                            theme.selected
-                        } else {
-                            theme.transparent
-                        })
-                        .hover(move |style| {
-                            style.bg(if selected {
-                                theme.selected
-                            } else {
-                                theme.hover
-                            })
-                        })
-                        .active(move |style| style.bg(theme.selected))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_update_mirror(&id, cx);
-                        }))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(7.))
-                                .child(div().size(px(7.)).rounded_full().bg(if selected {
-                                    theme.accent
-                                } else {
-                                    color
-                                }))
-                                .child(txt(
-                                    result.label.clone(),
-                                    12.,
-                                    theme.ink,
-                                    FontWeight::NORMAL,
-                                )),
-                        )
-                        .child(txt(
-                            if selected {
-                                format!("{latency} · 当前")
-                            } else {
-                                latency
-                            },
-                            11.,
-                            color,
-                            FontWeight::MEDIUM,
-                        ))
-                        .into_any_element(),
-                );
-            }
-        }
-        let update_card = section_card("更新通道", "", theme, update_rows);
         let license_rows = vec![
             info_row("BiliDownloader", "桌面程序", theme),
             info_row("下载内核", "BBDown 1.6.3（nilaoda/BBDown）", theme),
@@ -7927,6 +7993,7 @@ impl AppView {
 
 fn txt(text: impl Into<SharedString>, size: f32, color: Rgba, weight: FontWeight) -> Label {
     Label::new(text.into())
+        .id(next_label_id())
         .text_size(px(size))
         .text_color(color)
         .font_weight(weight)
@@ -8159,91 +8226,212 @@ where
         .into_any_element()
 }
 
-fn secondary_selection(id_prefix: &str, motion: &SubnavMotion, theme: Palette) -> AnyElement {
-    let from = motion.from as f32;
-    let to = motion.to as f32;
-    let item_height = SECONDARY_ITEM_HEIGHT;
-    let step = item_height + SECONDARY_NAV_GAP;
-    let ring = 1.0;
-    let mut pill = div()
-        .absolute()
-        .left(px(SECONDARY_TRACK_PADDING - ring))
-        .right(px(SECONDARY_TRACK_PADDING - ring))
-        .top(px(0.))
-        .h(px(item_height + ring * 2.0))
-        .rounded(px(5.))
-        .border_1()
-        .border_color(theme.stroke)
-        .child(div().size_full().rounded(px(4.)).bg(theme.control_checked));
-    if theme.control_checked.a >= 1.0 {
-        pill = pill.shadow(vec![BoxShadow {
-            color: rgba(0x00000014).into(),
-            offset: point(px(0.), px(1.)),
-            blur_radius: px(2.),
-            spread_radius: px(0.),
-            inset: false,
-        }]);
+impl<const N: usize> NavMotion<N> {
+    fn transitioning(&self) -> bool {
+        self.from != self.to
+            && !WINUI_REDUCE_MOTION.load(Ordering::Relaxed)
+            && self.started.elapsed() < Duration::from_millis(NAV_TRANSITION_MS)
     }
-    pill.with_animation(
-        SharedString::from(format!("{id_prefix}-selection-{}", motion.serial)),
-        winui_move_motion(),
-        move |this, delta| {
-            let position = from + (to - from) * delta;
-            this.top(px(SECONDARY_TRACK_PADDING - ring + position * step))
-        },
-    )
-    .into_any_element()
-}
 
-fn secondary_nav_item<F>(
-    id: &str,
-    label: &str,
-    active: bool,
-    previous: bool,
-    id_prefix: &str,
-    serial: u64,
-    theme: Palette,
-    cx: &mut Context<AppView>,
-    on_click: F,
-) -> AnyElement
-where
-    F: Fn(&mut AppView, &mut Context<AppView>) + 'static,
-{
-    let to_color = if active { theme.ink } else { theme.muted };
-    let from_color = if previous { theme.ink } else { theme.muted };
-    let label_element: AnyElement = if active || previous {
-        Label::new(label.to_string())
-            .text_size(px(13.))
-            .font_weight(FontWeight::MEDIUM)
-            .with_animation(
-                SharedString::from(format!("{id_prefix}-color-{id}-{serial}")),
-                winui_color_motion(),
-                move |this, delta| this.text_color(mix_rgba(from_color, to_color, delta)),
-            )
-            .into_any_element()
-    } else {
-        txt(label.to_string(), 13., to_color, FontWeight::MEDIUM).into_any_element()
-    };
-    h_flex()
-        .id(SharedString::from(id.to_string()))
-        .w_full()
-        .h(px(SECONDARY_ITEM_HEIGHT))
-        .items_center()
-        .px(px(14.))
-        .rounded(px(4.))
-        .bg(theme.transparent)
-        .cursor_pointer()
-        .hover(move |style| {
-            style.bg(if active {
-                theme.hover_strong
-            } else {
-                theme.hover
+    fn item(
+        &self,
+        index: usize,
+        label: &'static str,
+        name: IconName,
+        collapsed: bool,
+        theme: Palette,
+    ) -> Stateful<Div> {
+        let prefix = self.prefix;
+        let active = self.to == index;
+        let color_active = (active || index == self.from) && self.transitioning();
+        let to_text = if active { theme.ink } else { theme.muted };
+        let from_text = if index == self.from {
+            theme.ink
+        } else {
+            theme.muted
+        };
+        let to_icon = if active { theme.accent } else { theme.faint };
+        let from_icon = if index == self.from {
+            theme.accent
+        } else {
+            theme.faint
+        };
+        let icon_motion = self.icons[index].motion(name);
+        let icon: AnyElement = if color_active || icon_motion.is_some() {
+            let color_duration = if color_active { NAV_TRANSITION_MS } else { 0 };
+            let motion_duration = icon_motion
+                .map(|(motion, _, _)| motion.duration().as_millis() as u64)
+                .unwrap_or(0);
+            let duration = color_duration.max(motion_duration);
+            let key = ElementId::NamedInteger(
+                SharedString::from(format!("{prefix}-icon-{}-{}", label, self.serial)),
+                self.icons[index].plays,
+            );
+            let nav_started = self.started;
+            Icon::new(name)
+                .size_4()
+                .with_animation(
+                    key,
+                    winui_animation(duration, winui_ease_enter),
+                    move |icon, _| {
+                        let mut icon = if color_active {
+                            let t = (nav_started.elapsed().as_secs_f32()
+                                / Duration::from_millis(NAV_TRANSITION_MS).as_secs_f32())
+                            .clamp(0.0, 1.0);
+                            icon.text_color(mix_rgba(from_icon, to_icon, winui_ease_out(t)))
+                        } else {
+                            icon.text_color(to_icon)
+                        };
+                        if let Some((motion, since, _)) = icon_motion {
+                            let t = motion.played(Some(since), Instant::now()).unwrap_or(1.0);
+                            let pose = motion.pose(t);
+                            if pose != IconPose::REST {
+                                icon = icon.transform(pose.transformation());
+                            }
+                        }
+                        icon
+                    },
+                )
+                .into_any_element()
+        } else {
+            Icon::new(name)
+                .size_4()
+                .text_color(to_icon)
+                .into_any_element()
+        };
+        let label: AnyElement = if color_active {
+            Label::new(label)
+                .id(next_label_id())
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .with_animation(
+                    SharedString::from(format!("{prefix}-label-color-{}-{}", label, self.serial)),
+                    winui_color_motion(),
+                    move |this, delta| this.text_color(mix_rgba(from_text, to_text, delta)),
+                )
+                .into_any_element()
+        } else {
+            txt(label, 13., to_text, FontWeight::MEDIUM).into_any_element()
+        };
+        let mut item = h_flex()
+            .id(SharedString::from(format!("{prefix}-{index}")))
+            .w_full()
+            .items_center()
+            .gap(px(if collapsed { 0.0 } else { 10.0 }))
+            .px(px(if collapsed { 0.0 } else { 14.0 }))
+            .rounded(px(4.))
+            .bg(theme.transparent)
+            .cursor_pointer()
+            .hover(move |style| {
+                style.bg(if active {
+                    theme.hover_strong
+                } else {
+                    theme.hover
+                })
             })
-        })
-        .active(move |style| style.bg(theme.press))
-        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
-        .child(label_element)
-        .into_any_element()
+            .active(move |style| style.bg(theme.press))
+            .child(icon);
+        if collapsed {
+            item = item.justify_center();
+        } else {
+            item = item.child(label);
+        }
+        item
+    }
+
+    // 背景和左侧强调条共用动画；主菜单跨组时直接定位到新组中的目标行。
+    fn selection(
+        &self,
+        group: std::ops::Range<usize>,
+        height: f32,
+        gap: f32,
+        theme: Palette,
+    ) -> Option<AnyElement> {
+        if !group.contains(&self.to) {
+            return None;
+        }
+        let to = (self.to - group.start) as f32;
+        let from = if group.contains(&self.from) && self.transitioning() {
+            (self.from - group.start) as f32
+        } else {
+            to
+        };
+        let step = height + gap;
+        let mut face = div()
+            .absolute()
+            .left(px(0.))
+            .right(px(0.))
+            .top(px(0.))
+            .h(px(height))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(theme.stroke)
+            .bg(theme.control_checked);
+        if theme.control_checked.a >= 1.0 {
+            face = face.shadow(vec![BoxShadow {
+                color: rgba(0x00000014).into(),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(2.),
+                spread_radius: px(0.),
+                inset: false,
+            }]);
+        }
+        Some(
+            face.with_animation(
+                SharedString::from(format!(
+                    "{}-selection-{}-{}",
+                    self.prefix, group.start, self.serial
+                )),
+                winui_move_motion(),
+                move |this, delta| {
+                    let position = from + (to - from) * delta;
+                    this.top(px(position * step))
+                },
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(1.))
+                    .top(px((height - 16.0) / 2.0))
+                    .w(px(3.))
+                    .h(px(16.))
+                    .rounded(px(2.))
+                    .bg(theme.accent),
+            )
+            .into_any_element(),
+        )
+    }
+
+    fn secondary_track(
+        &self,
+        title: &'static str,
+        items: [Stateful<Div>; N],
+        theme: Palette,
+    ) -> AnyElement {
+        let rows = v_flex()
+            .relative()
+            .w_full()
+            .gap(px(SECONDARY_NAV_GAP))
+            .children(self.selection(0..N, SECONDARY_ITEM_HEIGHT, SECONDARY_NAV_GAP, theme))
+            .children(items.map(|item| item.h(px(SECONDARY_ITEM_HEIGHT))));
+        let nav = div()
+            .w_full()
+            .p(px(SECONDARY_TRACK_PADDING))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.stroke)
+            .bg(theme.layer)
+            .child(rows);
+        v_flex()
+            .w(px(SECONDARY_NAV_WIDTH))
+            .flex_shrink_0()
+            .h_full()
+            .gap(px(8.))
+            .pt(px(2.))
+            .child(txt(title, 11., theme.faint, FontWeight::SEMIBOLD))
+            .child(nav)
+            .into_any_element()
+    }
 }
 
 fn mini_theme_preview(dark: bool, accent: Rgba, compact: bool) -> AnyElement {
@@ -8498,6 +8686,44 @@ fn single_target(raw: &str) -> String {
         .unwrap_or_default()
 }
 
+fn enqueue_targets(
+    queue: &mut Vec<QueueItem>,
+    next_id: &mut u64,
+    raw: &str,
+    page: Result<String, String>,
+    start_now: bool,
+    configure: impl Fn(&mut QueueItem),
+) -> Result<usize, String> {
+    let targets = normalize_targets(raw);
+    if targets.is_empty() {
+        return Err("请先填写视频地址或视频号".into());
+    }
+    // 先验证全部输入，避免重新提交相同地址时因分 P 无效而丢失原任务。
+    let page = page?;
+    let mut count = 0;
+    for url in targets {
+        if !start_now && queue.iter().any(|item| item.url == url) {
+            continue;
+        }
+        let mut item = QueueItem::new(*next_id, url);
+        *next_id = next_id.wrapping_add(1);
+        item.page = page.clone();
+        item.open_folder = start_now;
+        configure(&mut item);
+        if start_now {
+            queue.retain(|old| old.url != item.url);
+            queue.insert(0, item);
+            return Ok(1);
+        }
+        queue.push(item);
+        count += 1;
+    }
+    if count == 0 {
+        return Err("这些地址已在队列中".into());
+    }
+    Ok(count)
+}
+
 fn quality_priority_label(value: &str) -> String {
     match quality_priority_option(value) {
         "auto" => "自动（最高清晰度）".to_string(),
@@ -8716,6 +8942,7 @@ fn render_qr(url: &str, _theme: Palette) -> AnyElement {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        reset_label_ids();
         WINUI_REDUCE_MOTION.store(cx.reduce_motion(), Ordering::Relaxed);
         if let Some(interval) = window.refresh_interval(cx) {
             let seconds = interval.as_secs_f32();
@@ -8745,13 +8972,38 @@ impl Render for AppView {
             self.settings_enter.settle();
             self.download_enter.settle();
         }
+        if cx.reduce_motion() {
+            if let Some(reveal) = self.theme_reveal.take() {
+                if !reveal.switched {
+                    self.set_theme_dark(reveal.target_dark, cx);
+                }
+            }
+        } else if let Some(reveal) = self.theme_reveal {
+            let fade_done = reveal.switched
+                && reveal
+                    .fade_started
+                    .map(|started| {
+                        started.elapsed().as_secs_f32() >= THEME_REVEAL_FADE_MS as f32 / 1000.0
+                    })
+                    .unwrap_or(false);
+            if fade_done {
+                self.theme_reveal = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
         self.schedule_entrances(window, cx);
         let theme = Palette::for_mode(self.dark, accent_color(&self.config, self.dark));
         set_current_palette(theme);
         if !matches!(self.startup_state, StartupState::Ready) {
-            return self.render_startup_gate(theme, cx);
+            let gate = self.render_startup_gate(theme, cx);
+            let mut root = div().relative().size_full().child(gate);
+            if let Some(overlay) = self.render_theme_reveal() {
+                root = root.child(overlay);
+            }
+            return root.into_any_element();
         }
-        let titlebar = self.render_titlebar(theme);
+        let titlebar = self.render_titlebar(theme, cx);
         let sidebar = self.render_sidebar(theme, cx);
         let content = match self.page {
             Page::Home => self.render_home_page(theme, cx),
@@ -8871,6 +9123,9 @@ impl Render for AppView {
                 .into_any_element();
             root = root.child(toast);
         }
+        if let Some(overlay) = self.render_theme_reveal() {
+            root = root.child(overlay);
+        }
         root.into_any_element()
     }
 }
@@ -8885,7 +9140,7 @@ mod tests {
         should_load_update_links, single_target, update_status, winui_ease, winui_ease_enter,
         winui_ease_move,
     };
-    use crate::model::{Config, DEFAULT_DFN_PRIORITY, RemoteInfo};
+    use crate::model::{Config, DEFAULT_DFN_PRIORITY, QueueItem, QueueStatus, RemoteInfo};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -8907,6 +9162,62 @@ mod tests {
         assert_eq!(single_target(" BV1aa "), "BV1aa");
         assert_eq!(single_target("BV1aa，BV1bb BV1cc"), "BV1aa");
         assert_eq!(single_target("  "), "");
+    }
+
+    #[test]
+    fn invalid_single_submission_preserves_existing_queue_and_id() {
+        let mut existing = QueueItem::new(1, "BV1aa".into());
+        existing.status = QueueStatus::Success;
+        existing.output_file = "previous.mp4".into();
+        let mut queue = vec![existing];
+        let mut next_id = 2;
+        let result = super::enqueue_targets(
+            &mut queue,
+            &mut next_id,
+            "BV1aa",
+            Err("分 P 为空".into()),
+            true,
+            |_| {},
+        );
+        assert!(result.is_err());
+        assert_eq!(next_id, 2);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].output_file, "previous.mp4");
+        assert_eq!(queue[0].status, QueueStatus::Success);
+    }
+
+    #[test]
+    fn single_start_replaces_only_its_target_and_batch_add_skips_duplicates() {
+        let mut queue = vec![QueueItem::new(1, "BV1aa".into())];
+        queue[0].status = QueueStatus::Stopped;
+        let mut next_id = 2;
+        let count = super::enqueue_targets(
+            &mut queue,
+            &mut next_id,
+            "BV1aa，BV1bb BV1cc BV1bb",
+            Ok("ALL".into()),
+            false,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        let count = super::enqueue_targets(
+            &mut queue,
+            &mut next_id,
+            "BV1cc",
+            Ok("1,3-5".into()),
+            true,
+            |item| item.audio_mp3 = true,
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue[0].url, "BV1cc");
+        assert_eq!(queue[0].page, "1,3-5");
+        assert!(queue[0].audio_mp3 && queue[0].open_folder);
+        assert_eq!(queue[1].status, QueueStatus::Stopped);
+        assert_eq!(queue[2].url, "BV1bb");
+        assert_eq!(queue[2].status, QueueStatus::Pending);
     }
 
     #[test]

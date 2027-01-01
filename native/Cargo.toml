@@ -1,6 +1,6 @@
 [package]
 name = "bili-downloader-native"
-version = "2.4.4"
+version = "2.4.5"
 edition = "2024"
 description = "BiliDownloader 的原生 Windows 桌面界面（Rust + GPUI Kit）"
 license = "MIT"
