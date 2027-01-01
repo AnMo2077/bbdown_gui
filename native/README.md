@@ -9,8 +9,8 @@
 - **原生桌面窗口**：GPUI Kit 1.2 / GPUI，D3D11 渲染，自定义标题栏与可折叠的左侧导航栏；顶层菜单按旧版 Web UI 恢复为「首页 / 下载 / 登录 / 设置 / 关于」，指标卡不使用柱状“心率图”。
 - **侧栏折叠**：左侧导航可一键折叠为 64px 单图标栏，展开态保留「工作区」、队列计数与底部状态卡片；折叠态只显示居中图标、紧凑状态点与主题图标按钮，悬停导航图标时在其右侧显示名称提示。宽度切换以 Argus 的 167ms `ease_move` 动画过渡，折叠状态写入配置并跨启动保持。
 - **单文件便携版**：`portable` 特性会把 BBDown、ffmpeg 及 DLL、aria2c、curl 追加到 exe 末尾的 overlay，不进入 Windows 启动时加载的镜像段；首次启动先显示准备界面并后台解压到 `%TEMP%\AnMokkk_Studio\BiliDownloader\portable\<版本>`，之后启动直接复用，只需映射小型主程序。所有设置保存到注册表 `HKCU\Software\AnMokkk_Studio\BiliDownloader`，默认下载到系统视频目录的 `BiliDownloaders`。
-- **WinUI 风格动效**：复用 Argus 的 Fluent 曲线与时长：控件过渡 167ms、导航/分段指示器 250ms `cubic-bezier(0.33, 0, 0.1, 1)`、页面/二级内容 250ms `cubic-bezier(0.33, 1, 0.68, 1)` 上滑进入，文字颜色 250ms 交叉淡变，下拉菜单 167ms 展开，Toast 与更新弹窗淡入上滑；侧栏图标悬停时播放 Argus 式一次性动作（旋转、摆动、轻推、缩放）；同时遵循系统「减少动画」设置。
-- **动效帧率**：不再固定为 180 fps。界面读取 `Window::refresh_interval`，自动采用窗口所在显示器的刷新率（限制在 24–360 fps），并通过 `Window::observe_window_display` 在更换显示器或刷新率变化后立即更新；设置页可在「界面与动效」中查看当前刷新率，或选择自动 / 30 / 60 / 75 / 90 / 100 / 120 / 144 / 165 / 180 / 240 / 360 fps 的固定上限，选择后立即生效并保存。所有过渡与图标动画都使用这一个动态上限，同时保留 `inactive_frame_interval = None`，窗口失焦不额外降频。
+- **WinUI 风格动效**：复用 Argus 的 Fluent 曲线与时长：控件过渡 167ms、导航/分段指示器 250ms `cubic-bezier(0.33, 0, 0.1, 1)`、页面/二级内容 250ms `cubic-bezier(0.33, 1, 0.68, 1)` 上滑进入，文字颜色 250ms 交叉淡变，下拉菜单 167ms 展开，Toast 与更新弹窗淡入上滑；侧栏图标悬停时播放 Argus 式一次性动作（旋转、摆动、轻推、缩放）；同时遵循系统「减少动画」设置。按钮、开关、分P/清晰度选择直接复用 Argus 的 `button_face` / `switch` / `segments` 设计：按钮即时 hover/active 与底部控制边；开关 40×20、167ms 拇指位移、hover/active 放大；分P/清晰度使用 `layer` 轨道与 `control_checked` 抬升胶囊；颜色全部从 App 的 `Palette` 读取，切换强调色或明暗主题立即联动。
+- **动效帧率**：不再固定为 180 fps。界面读取 `Window::refresh_interval`，自动采用窗口所在显示器的刷新率（限制在 24–360 fps），并通过 `Window::observe_window_display` 在更换显示器或刷新率变化后立即更新；设置页可在「界面与动效」中查看当前刷新率，或选择自动 / 30 / 60 / 75 / 90 / 100 / 120 / 144 / 165 / 180 / 240 / 360 fps 的固定上限，选择后立即生效并保存。自动模式与固定上限不低于显示器刷新率时不设置 `with_max_fps`，直接跟随 VSync 的下一帧回调，避免定时唤醒与 VSync 错拍造成抽帧；只有固定上限低于显示器刷新率时才用 `with_max_fps` 定时器节流。所有过渡与图标动画共享这套调度；同时保留 `inactive_frame_interval = None`，窗口失焦不额外降频。
 - **WinUI 风格主题设置**：浅色 / 深色 / 跟随系统主题预览卡片、12 个预设强调色（每种都有独立的明暗变体）、旧版 `#RRGGBB` 自定义强调色，以及读取 `HKCU\Software\Microsoft\Windows\DWM\AccentColor` 的「跟随 Windows」模式。
 - **强调色全局生效**：导航选中条、按钮、开关、输入光标 / 选区 / 焦点环、进度条与指标卡都会跟随主题色；主按钮前景色按相对亮度自动选择深色或白色文字。
 - **WinUI 风格 ComboBox**：强调色来源、登录日志密度、默认清晰度与更新通道使用自绘 GPUI 下拉控件：4px 圆角触发器、6px 圆角浮层、选中项左侧强调条与点击外部关闭。清晰度下拉提供「自动（最高清晰度）」以及 8K 到 360P 的各档位；自动保存为空值，下载时按从高到低的优先级选择当前账号可用的最高清晰度。
@@ -113,7 +113,7 @@ GitHub Raw 通过系统代理正常获取公告（2.4.3）：
 - 页面切换复用 Argus 的页面进入动画：内容 250ms 按 `cubic-bezier(0.33, 1, 0.68, 1)` 从下方 24px 上滑进入，不再依赖透明度；快速连续切换时第一帧只以起始位移绘制，等新页面真正呈现后的下一帧才启动进入动画（`EntranceClock`），随后由 GPUI 缓存的动画元素播放，不再每帧重建页面，也不会绕过帧率上限。指标卡数字变化时短暂淡入并上移，下载进度条从上一进度平滑过渡到新进度。
 - 下拉菜单展开动画为 167ms `ease_out` 高度展开；Toast 200ms 淡入上滑；更新弹窗 250ms 淡入上滑。切换控件、选项、主题卡片与导航项均有 WinUI 风格的按压反馈。
 - 动效通过系统 `reduce_motion` 开关统一降级：开启「减少动画」后所有过渡立即完成，不执行位移或展开动画。
-- 动效帧率由 `WINUI_MAX_FPS` 与 `winui_animation(...).with_max_fps(...)` 控制：自动模式取窗口所在显示器的刷新率（四舍五入并限制在 24–360 fps），固定模式取设置里的上限。显示属性变化时通过 `Window::observe_window_display` 刷新并触发重绘；同时 `inactive_frame_interval = None`，窗口失焦不自动降低刷新。帧率数值只在设置页的「界面与动效」中显示。
+- 动效帧率由 `WINUI_MAX_FPS` 与 `WINUI_FRAME_CAP` 控制：自动模式取窗口所在显示器的刷新率（四舍五入并限制在 24–360 fps），不设置 `with_max_fps`，动画直接使用 GPUI 的 VSync 下一帧回调（`window.request_animation_frame()`）。固定模式取设置里的上限；仅当上限低于显示器刷新率时，`winui_animation(...)` 才追加 `with_max_fps(...)` 用定时器节流。显示属性变化时通过 `Window::observe_window_display` 刷新并触发重绘；同时 `inactive_frame_interval = None`，窗口失焦不自动降低刷新。帧率数值只在设置页的「界面与动效」中显示。
 - GPUI 在 Windows 上通过 DWM/VSync 呈现，实际帧率不会超过显示器刷新率；界面已移除 180fps 文案与 `Native`、`Rust · GPUI Kit` 标题栏标识。
 - 可用 `--frame-benchmark 5` 让窗口连续重绘 5 秒，结果只写入数据目录的 `frame_benchmark.json`，用于高刷新率显示器自查。
 
@@ -128,6 +128,18 @@ GitHub Raw 通过系统代理正常获取公告（2.4.3）：
 折叠状态下的图标悬停提示（Argus 式图标动作同时播放）：
 
 ![折叠侧栏图标悬停提示](../docs/screenshots/native/sidebar-collapsed-tooltip.png)
+
+Argus 风格按钮、开关与分P/清晰度分段控件（深色主题，橙色强调色）：
+
+![Argus 风格按钮、开关与分段控件](../docs/screenshots/native/download-argus-controls.png)
+
+浅色主题下的同一组控件（强调色、边框与选中胶囊随主题联动）：
+
+![浅色主题 Argus 风格控件](../docs/screenshots/native/download-argus-light.png)
+
+设置页的 Argus 风格开关（关闭为描边轨道，开启为强调色填充）：
+
+![设置页 Argus 风格开关](../docs/screenshots/native/settings-argus-switches.png)
 
 ## 运行
 
@@ -286,8 +298,9 @@ native/
 - 动效实测：`--motion-tour` 与 `--subnav-tour` 自动轮播并以约 120ms 间隔连续截帧；主导航、下载二级菜单与设置二级菜单的选中胶囊均连续移动，没有选中背景瞬移，文字颜色平滑交叉。
 - Argus 动效对齐实测：复用其 Fluent 曲线与 167ms / 250ms 时长后，帧率自检 178.5 fps，设置页二级菜单轮播 179.64 fps；关于页下拉只显示 GitHub Raw 与 GitHub 国内镜像，控件圆角与导航按压反馈符合新的 WinUI 风格。
 - 侧栏折叠实测：点击折叠按钮后侧栏收窄为 64px 图标栏，只保留居中图标、折叠按钮、紧凑状态点与主题图标按钮；设置项仍保持选中，折叠状态写入注册表 `sidebar_collapsed = true` 并在重启后保持。折叠态悬停导航图标时右侧显示名称提示（如「下载」），图标同时播放旋转 / 轻推 / 缩放动作。
-- 帧率自动识别与调整实测：默认自动模式在 180Hz 显示器上识别为 `180 Hz`，`--frame-benchmark 5` 写出 `"target_fps": 180, "fps_mode": "auto"`，实测 179.92 fps；在设置页把上限改为 60 fps 后立即显示「60 fps（固定）」和「当前有效动效帧率：60 fps」，`fps_limit = "60"` 写入注册表，同一自检写出 `"target_fps": 60, "fps_mode": "fixed"`。注意 `--frame-benchmark` 会主动连续重绘，因此其 `fps` 字段表示渲染吞吐；动画帧率上限通过所有动画元素的 `with_max_fps` 调度生效，`target_fps` 字段用于核对配置。
-- 最终构建切换实测：`--motion-tour --frame-benchmark 6` 179.81 fps、`--subnav-tour --frame-benchmark 6` 179.82 fps，连续切换顶层页面与设置二级分类均正常退出、无报错；页面与二级内容进入动画在首帧重新计时后由 GPUI 缓存动画元素播放。
+- 帧率自动识别与调整实测：默认自动模式在 180Hz 显示器上识别为 `180 Hz`，`--frame-benchmark 5` 写出 `"target_fps": 180, "fps_mode": "auto"`，当前构建实测 179.68 fps；页面轮播 179.87 fps，设置二级轮播 179.65 fps。改为固定 60 fps 后显示「60 fps（固定）」并写回 `fps_limit = "60"`，同一自检写出 `"target_fps": 60, "fps_mode": "fixed"`。自动模式不设置 `with_max_fps`，直接跟随 VSync 的下一帧回调；只有固定上限低于显示器刷新率时才使用定时器节流。注意 `--frame-benchmark` 会主动连续重绘，因此其 `fps` 字段表示渲染吞吐，`target_fps` 字段用于核对动画帧率配置。
+- 最终构建切换实测：`--motion-tour --frame-benchmark 6` 179.87 fps、`--subnav-tour --frame-benchmark 6` 179.65 fps，连续切换顶层页面与设置二级分类均正常退出、无报错；页面与二级内容进入动画在首帧重新计时后由 GPUI 缓存动画元素播放。
+- Argus 控件复用实测：下载页按钮、开关、分P与清晰度改为 Argus 风格的按钮面、开关轨道与抬升胶囊。实际点击 MP3 开关开启（强调色轨道、深色拇指）再关闭、点击「指定分P」（出现分P编号输入）、选择清晰度档位（选中胶囊切换），应用均保持运行；切换橙色强调色后主按钮、开关、选中胶囊与导航强调条全部同步变为橙色；浅色主题下按钮、开关与分段控件对比度正常。
 - 清晰度下拉实测：设置页下拉默认选中「自动（最高清晰度）」，并列出 8K 超高清到 360P 流畅的完整档位；选择 4K / 8K 后注册表 `dfn_priority` 写入对应值，点击「保存设置」后仍保持该值；重新选择「自动」后 `dfn_priority` 写回空字符串，下载时回退到从高到低的清晰度优先级列表。
 - 最近记录实测：单个下载页预置 3 条记录时显示「清除」按钮；点击后列表变为「暂无下载记录」、计数归零、按钮禁用，`download_history.json` 写回 `[]`。
 - 单个下载输入实测：批量粘贴徽标与「每行一个」提示已移除，输入框为单行；单元测试验证多目标文本只保留第一个，下载队列页的批量粘贴保持不变。

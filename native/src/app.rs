@@ -1,4 +1,6 @@
-use std::cell::RefCell;
+extern crate gpui_kit as gpui;
+
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -8,15 +10,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Button as BaseButton;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{
-    Disableable as _, Icon, Sizable as _, Theme, ThemeMode, TitleBar,
-    button::{Button, ButtonVariants},
-    h_flex,
+    Icon, Sizable as _, Theme, ThemeMode, TitleBar, h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     label::Label,
     spinner::Spinner,
-    switch::Switch,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::*;
@@ -48,6 +49,8 @@ const MOTION_FPS_MIN: u32 = 24;
 const MOTION_FPS_MAX: u32 = 360;
 const MOTION_FPS_PRESETS: &[u32] = &[30, 60, 75, 90, 100, 120, 144, 165, 180, 240, 360];
 static WINUI_MAX_FPS: AtomicU32 = AtomicU32::new(60);
+/// 固定帧率且低于显示器刷新率时，才用定时器限制动画帧；自动模式始终跟随 VSync。
+static WINUI_FRAME_CAP: AtomicBool = AtomicBool::new(false);
 const SIDEBAR_WIDTH: f32 = 200.0;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 64.0;
 const NAV_ITEM_HEIGHT: f32 = 42.0;
@@ -330,9 +333,14 @@ fn winui_animation(duration_ms: u64, easing: fn(f32) -> f32) -> Animation {
     } else {
         duration_ms
     };
-    Animation::new(Duration::from_millis(duration))
-        .with_easing(easing)
-        .with_max_fps(WINUI_MAX_FPS.load(Ordering::Relaxed) as f32)
+    let mut animation = Animation::new(Duration::from_millis(duration)).with_easing(easing);
+    // Argus 的动效直接跟随 VSync 的下一次帧回调。只有在用户显式选择低于显示器
+    // 刷新率的固定上限时，才交给定时器节流；否则定时唤醒会与 VSync 错拍，看起来
+    // 像随机抽帧。
+    if WINUI_FRAME_CAP.load(Ordering::Relaxed) {
+        animation = animation.with_max_fps(WINUI_MAX_FPS.load(Ordering::Relaxed) as f32);
+    }
+    animation
 }
 
 fn winui_color_motion() -> Animation {
@@ -565,6 +573,7 @@ impl IconPlay {
 
 #[derive(Clone, Copy)]
 struct Palette {
+    dark: bool,
     bg: Rgba,
     card: Rgba,
     card_alt: Rgba,
@@ -586,6 +595,10 @@ struct Palette {
     press: Rgba,
     layer: Rgba,
     control_checked: Rgba,
+    control_face: Rgba,
+    control_hover: Rgba,
+    control_edge: Rgba,
+    on_danger: Rgba,
     selected: Rgba,
     transparent: Rgba,
 }
@@ -594,6 +607,7 @@ impl Palette {
     fn for_mode(dark: bool, accent: Rgba) -> Self {
         let mut palette = if dark {
             Self {
+                dark: true,
                 bg: rgb(0x191a1e),
                 card: rgb(0x23252b),
                 card_alt: rgb(0x2a2d34),
@@ -615,11 +629,16 @@ impl Palette {
                 press: rgba(0xffffff08),
                 layer: rgba(0xffffff09),
                 control_checked: rgba(0xffffff1f),
+                control_face: rgba(0xffffff0f),
+                control_hover: rgba(0xffffff16),
+                control_edge: rgba(0xffffff0e),
+                on_danger: rgb(0x2a0400),
                 selected: rgba(0x4cc2ff24),
                 transparent: rgba(0x00000000),
             }
         } else {
             Self {
+                dark: false,
                 bg: rgb(0xf3f3f3),
                 card: rgb(0xffffff),
                 card_alt: rgb(0xf7f8fa),
@@ -641,6 +660,10 @@ impl Palette {
                 press: rgba(0x00000012),
                 layer: rgba(0xffffff80),
                 control_checked: rgb(0xffffff),
+                control_face: rgb(0xffffff).opacity(0.72),
+                control_hover: rgb(0xfafafa).opacity(0.55),
+                control_edge: rgba(0x00000012),
+                on_danger: rgb(0xffffff),
                 selected: rgba(0x0067c01c),
                 transparent: rgba(0x00000000),
             }
@@ -650,6 +673,380 @@ impl Palette {
         palette.on_accent = accent_on_color(accent);
         palette.selected = accent.opacity(if dark { 0.18 } else { 0.14 });
         palette
+    }
+}
+
+thread_local! {
+    /// 自绘 Argus 风格控件在构建时需要读取当前强调色主题；由 AppView::render 每帧写入。
+    static CURRENT_PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
+}
+
+fn set_current_palette(palette: Palette) {
+    CURRENT_PALETTE.with(|slot| slot.set(Some(palette)));
+}
+
+fn ui_palette() -> Palette {
+    CURRENT_PALETTE
+        .with(|slot| slot.get())
+        .unwrap_or_else(|| Palette::for_mode(true, rgb(0x4cc2ff)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonTone {
+    Plain,
+    Primary,
+    Danger,
+    Ghost,
+}
+
+/// Argus 风格按钮：32px（small 24px）、4px 圆角、描边与底部控制边，
+/// hover / active 立即切换，不引入额外弹簧或定时器延迟。
+#[derive(IntoElement)]
+struct Button {
+    id: SharedString,
+    label: Option<SharedString>,
+    icon: Option<IconName>,
+    tone: ButtonTone,
+    outline: bool,
+    small: bool,
+    loading: bool,
+    loading_icon: Option<IconName>,
+    disabled: bool,
+    tooltip: Option<SharedString>,
+    accessibility_label: Option<SharedString>,
+    w_full: bool,
+    on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+}
+
+impl Button {
+    fn new(id: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: None,
+            icon: None,
+            tone: ButtonTone::Plain,
+            outline: false,
+            small: false,
+            loading: false,
+            loading_icon: None,
+            disabled: false,
+            tooltip: None,
+            accessibility_label: None,
+            w_full: false,
+            on_click: None,
+        }
+    }
+
+    fn primary(mut self) -> Self {
+        self.tone = ButtonTone::Primary;
+        self
+    }
+
+    fn danger(mut self) -> Self {
+        self.tone = ButtonTone::Danger;
+        self
+    }
+
+    fn ghost(mut self) -> Self {
+        self.tone = ButtonTone::Ghost;
+        self
+    }
+
+    fn outline(mut self) -> Self {
+        self.outline = true;
+        self
+    }
+
+    fn small(mut self) -> Self {
+        self.small = true;
+        self
+    }
+
+    fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
+        self
+    }
+
+    fn loading_icon(mut self, icon: IconName) -> Self {
+        self.loading_icon = Some(icon);
+        self
+    }
+
+    fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessibility_label = Some(label.into());
+        self
+    }
+
+    fn w_full(mut self) -> Self {
+        self.w_full = true;
+        self
+    }
+
+    fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Button {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let Button {
+            id,
+            label,
+            icon,
+            tone,
+            outline,
+            small,
+            loading,
+            loading_icon,
+            disabled,
+            tooltip,
+            accessibility_label,
+            w_full,
+            on_click,
+        } = self;
+        let p = ui_palette();
+        let height = if small { 24.0 } else { 32.0 };
+        let interactive = !disabled && !loading;
+        let icon_only = label.is_none() && icon.is_some() && !loading;
+        let (bg, fg, border) = match tone {
+            ButtonTone::Primary => (p.accent, p.on_accent, p.transparent),
+            ButtonTone::Danger if outline => (p.control_face, p.danger, p.danger.opacity(0.45)),
+            ButtonTone::Danger => (p.danger, p.on_danger, p.transparent),
+            ButtonTone::Ghost => (p.transparent, p.ink, p.transparent),
+            ButtonTone::Plain => (p.control_face, p.ink, p.stroke),
+        };
+        let hover_bg = match tone {
+            ButtonTone::Plain => p.control_hover,
+            ButtonTone::Ghost => p.hover,
+            ButtonTone::Primary => mix_rgba(
+                p.accent,
+                if p.dark { rgb(0xffffff) } else { rgb(0x000000) },
+                if p.dark { 0.14 } else { 0.10 },
+            ),
+            ButtonTone::Danger if outline => p.danger.opacity(0.12),
+            ButtonTone::Danger => mix_rgba(
+                p.danger,
+                if p.dark { rgb(0xffffff) } else { rgb(0x000000) },
+                if p.dark { 0.12 } else { 0.08 },
+            ),
+        };
+        let active_bg = match tone {
+            ButtonTone::Primary => p.accent.opacity(0.9),
+            ButtonTone::Danger if outline => p.danger.opacity(0.20),
+            ButtonTone::Danger => p.danger.opacity(0.9),
+            ButtonTone::Plain | ButtonTone::Ghost => p.press,
+        };
+        let active_fg = match tone {
+            ButtonTone::Plain | ButtonTone::Ghost => p.muted,
+            _ => fg,
+        };
+
+        let mut base = BaseButton::new(ElementId::Name(id))
+            .relative()
+            .h(px(height))
+            .flex_shrink_0()
+            .gap(px(6.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .text_color(fg)
+            .text_size(px(13.))
+            .whitespace_nowrap()
+            .disabled(!interactive);
+        if w_full {
+            base = base.w_full();
+        } else if icon_only {
+            base = base.w(px(height));
+        } else {
+            base = base.px(px(if small { 8.0 } else { 12.0 }));
+        }
+        if disabled {
+            base = base.opacity(0.5).cursor_not_allowed();
+        } else if loading {
+            base = base.cursor_not_allowed();
+        } else {
+            base = base
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover_bg))
+                .active(move |style| style.bg(active_bg).text_color(active_fg));
+        }
+        if matches!(tone, ButtonTone::Plain) {
+            base = base.child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .h(px(1.))
+                    .bg(p.control_edge),
+            );
+        }
+
+        let announced = accessibility_label
+            .or_else(|| label.clone())
+            .or_else(|| tooltip.clone());
+        if let Some(tip) = tooltip {
+            base = base.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+        }
+        if let Some(name) = announced {
+            base = base.accessibility_label(name);
+        }
+        if loading {
+            base = base.child(
+                Spinner::new()
+                    .icon(Icon::new(loading_icon.unwrap_or(IconName::LoaderCircle)))
+                    .color(fg.into())
+                    .with_size(px(if small { 14.0 } else { 16.0 })),
+            );
+        } else if let Some(icon_name) = icon {
+            base = base.child(
+                Icon::new(icon_name)
+                    .with_size(px(if small { 14.0 } else { 16.0 }))
+                    .text_color(fg),
+            );
+        }
+        if let Some(label) = label {
+            base = base.child(label);
+        }
+        if let Some(handler) = on_click {
+            if interactive {
+                base = base.on_click(move |event, window, cx| handler(event, window, cx));
+            }
+        }
+        base.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    }
+}
+
+/// Argus 风格开关：40×20，开启时强调色填充；拇指在 167ms 内按 Fluent
+/// move 曲线滑动，并随 hover / active 轻微放大。位移由 gpui-base 的
+/// `transition` 驱动，直接跟随 VSync。
+#[derive(IntoElement)]
+struct Switch {
+    id: SharedString,
+    checked: bool,
+    disabled: bool,
+    on_change: Option<Rc<dyn Fn(&bool, &mut Window, &mut App)>>,
+}
+
+impl Switch {
+    fn new(id: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            checked: false,
+            disabled: false,
+            on_change: None,
+        }
+    }
+
+    fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    fn on_change(mut self, handler: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Switch {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = ui_palette();
+        let group = SharedString::from(format!("winui-switch-{}", self.id));
+        let offset = gpui_kit::base::motion::transition(
+            (ElementId::Name(self.id.clone()), "thumb"),
+            if self.checked { 20f32 } else { 0f32 },
+            gpui_kit::base::motion::Transition::new(Duration::from_millis(167))
+                .ease(winui_ease_move),
+            window,
+            cx,
+        );
+        let accent_hover = mix_rgba(
+            p.accent,
+            if p.dark { rgb(0xffffff) } else { rgb(0x000000) },
+            if p.dark { 0.12 } else { 0.08 },
+        );
+        let mut button = BaseButton::new(ElementId::Name(self.id.clone()))
+            .group(group.clone())
+            .role(Role::Switch)
+            .relative()
+            .w(px(40.))
+            .h(px(20.))
+            .flex_shrink_0()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(if self.checked { p.accent } else { p.muted })
+            .bg(if self.checked {
+                p.accent
+            } else {
+                p.transparent
+            })
+            .opacity(if self.disabled { 0.5 } else { 1.0 })
+            .disabled(self.disabled);
+        if self.checked && !self.disabled {
+            button = button
+                .cursor_pointer()
+                .hover(move |style| style.bg(accent_hover));
+        } else if self.disabled {
+            button = button.cursor_not_allowed();
+        } else {
+            button = button.cursor_pointer();
+        }
+        let thumb_color = if self.checked { p.on_accent } else { p.muted };
+        button = button.child(
+            div()
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .left(px(offset))
+                .w(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("switch-thumb")
+                        .size(px(12.))
+                        .rounded_full()
+                        .bg(thumb_color)
+                        .group_hover(group.clone(), |style| style.size(px(14.)))
+                        .group_active(group, |style| style.w(px(17.)).h(px(14.))),
+                ),
+        );
+        if let Some(handler) = self.on_change {
+            let next = !self.checked;
+            button = button.on_click(move |_, window, cx| {
+                handler(&next, window, cx);
+            });
+        }
+        button.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     }
 }
 
@@ -4751,7 +5148,17 @@ impl AppView {
         let mut page_section = v_flex()
             .gap(px(6.))
             .child(txt("分 P 范围", 12., theme.muted, FontWeight::MEDIUM))
-            .child(h_flex().gap(px(6.)).flex_wrap().children(page_chips));
+            .child(
+                h_flex()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .flex_wrap()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.stroke)
+                    .bg(theme.layer)
+                    .children(page_chips),
+            );
         if self.page_mode == PageMode::Specific {
             page_section = page_section.child(
                 h_flex()
@@ -4786,7 +5193,17 @@ impl AppView {
                         FontWeight::NORMAL,
                     )),
             )
-            .child(h_flex().gap(px(6.)).flex_wrap().children(quality_chips));
+            .child(
+                h_flex()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .flex_wrap()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.stroke)
+                    .bg(theme.layer)
+                    .children(quality_chips),
+            );
 
         let options = h_flex()
             .items_center()
@@ -6955,7 +7372,10 @@ impl AppView {
         let switch = Switch::new(SharedString::from(id.to_string()))
             .checked(checked)
             .disabled(disabled)
-            .on_change(cx.listener(move |this, checked, _, cx| on_change(this, *checked, cx)));
+            .on_change(cx.listener(move |this, checked, _, cx| {
+                on_change(this, *checked, cx);
+                cx.notify();
+            }));
         option_row(title, desc, theme, switch.into_any_element())
     }
 
@@ -7672,6 +8092,29 @@ fn multiline_label(text: &str, size: f32, color: Rgba) -> AnyElement {
         .into_any_element()
 }
 
+/// Argus `segment_face`：分段控件中不滑动的选中项使用抬起的 control_checked
+/// 内面、1px 外环和浅色主题阴影。清晰度与分 P 选项因需要换行，采用这种
+/// 逐项胶囊而不是跨行滑动的单胶囊。
+fn segment_face(theme: Palette) -> Div {
+    let mut face = div()
+        .absolute()
+        .inset_0()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(theme.stroke)
+        .child(div().size_full().rounded(px(3.)).bg(theme.control_checked));
+    if theme.control_checked.a >= 1.0 {
+        face = face.shadow(vec![BoxShadow {
+            color: rgba(0x00000014).into(),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(2.),
+            spread_radius: px(0.),
+            inset: false,
+        }]);
+    }
+    face
+}
+
 fn choice_chip<F>(
     id: &str,
     label: &str,
@@ -7684,31 +8127,35 @@ fn choice_chip<F>(
 where
     F: Fn(&mut AppView, &mut Context<AppView>) + 'static,
 {
-    let color = if active { theme.accent } else { theme.ink };
-    let border = if active { theme.accent } else { theme.stroke };
-    let bg = if active {
-        theme.accent.opacity(0.16)
-    } else {
-        theme.transparent
-    };
-    div()
+    let color = if active { theme.accent } else { theme.muted };
+    let mut chip = div()
         .id(SharedString::from(id.to_string()))
-        .px(px(9.))
-        .py(px(5.))
+        .relative()
+        .h(px(26.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
         .rounded(px(4.))
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .opacity(if disabled { 0.5 } else { 1.0 })
-        .cursor_pointer()
-        .hover(move |style| style.bg(if active { bg } else { theme.hover }))
-        .active(move |style| style.bg(if active { bg } else { theme.selected }))
+        .opacity(if disabled { 0.5 } else { 1.0 });
+    if !disabled {
+        chip = chip.cursor_pointer();
+        if !active {
+            chip = chip
+                .hover(move |style| style.bg(theme.hover))
+                .active(move |style| style.bg(theme.press));
+        }
+    }
+    if active {
+        chip = chip.child(segment_face(theme));
+    }
+    chip.child(txt(label.to_string(), 12.5, color, FontWeight::MEDIUM))
         .on_click(cx.listener(move |this, _, _, cx| {
             if !disabled {
                 on_click(this, cx);
             }
         }))
-        .child(txt(label.to_string(), 11., color, FontWeight::MEDIUM))
         .into_any_element()
 }
 
@@ -8080,10 +8527,10 @@ fn winui_select_trigger(
         .rounded(px(4.))
         .border_1()
         .border_color(if open { theme.accent } else { theme.stroke })
-        .bg(theme.input)
+        .bg(theme.control_face)
         .cursor_pointer()
-        .hover(move |style| style.bg(theme.card_alt))
-        .active(move |style| style.bg(theme.selected))
+        .hover(move |style| style.bg(theme.control_hover))
+        .active(move |style| style.bg(theme.press))
         .on_prepaint(move |bounds, _, _| {
             *slot.borrow_mut() = Some(bounds);
         })
@@ -8104,6 +8551,15 @@ fn winui_select_trigger(
             })
             .size_4()
             .text_color(theme.muted),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(0.))
+                .h(px(1.))
+                .bg(theme.control_edge),
         )
         .into_any_element()
 }
@@ -8268,7 +8724,22 @@ impl Render for AppView {
                     (1.0 / seconds).clamp(MOTION_FPS_MIN as f32, MOTION_FPS_MAX as f32);
             }
         }
-        WINUI_MAX_FPS.store(self.effective_motion_fps(), Ordering::Relaxed);
+        let configured_fps = configured_motion_fps(&self.config.fps_limit);
+        let target_fps = effective_motion_fps(self.display_hz, &self.config.fps_limit);
+        WINUI_MAX_FPS.store(target_fps, Ordering::Relaxed);
+        let display_fps = if self.display_hz.is_finite() {
+            self.display_hz
+                .round()
+                .clamp(MOTION_FPS_MIN as f32, MOTION_FPS_MAX as f32) as u32
+        } else {
+            60
+        };
+        // 自动模式与固定上限不低于显示器刷新率时都直接跟随 VSync；只有真正
+        // 需要压低帧率时才启用定时器节流。
+        WINUI_FRAME_CAP.store(
+            configured_fps.is_some() && target_fps < display_fps,
+            Ordering::Relaxed,
+        );
         if cx.reduce_motion() {
             self.page_enter.settle();
             self.settings_enter.settle();
@@ -8276,6 +8747,7 @@ impl Render for AppView {
         }
         self.schedule_entrances(window, cx);
         let theme = Palette::for_mode(self.dark, accent_color(&self.config, self.dark));
+        set_current_palette(theme);
         if !matches!(self.startup_state, StartupState::Ready) {
             return self.render_startup_gate(theme, cx);
         }
